@@ -1,0 +1,621 @@
+import { LOOKS, process, blur, plainDab, smartDab, fillHoles } from './engine.js';
+
+const $ = id => document.getElementById(id);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+const MAX_LAYERS = 10;
+// shortcut: photos are capped at 4096 px on the long side, the largest square canvas iOS allows. Tile the export to go bigger.
+const FULL = 4096;
+const PROXY = 1600; // editing and mask size, so sliders stay live
+const MODES = {
+  Normal: 'source-over', Multiply: 'multiply', Screen: 'screen', Overlay: 'overlay',
+  'Soft Light': 'soft-light', 'Hard Light': 'hard-light', Darken: 'darken', Lighten: 'lighten',
+  Dodge: 'color-dodge', Burn: 'color-burn', Difference: 'difference', Color: 'color', Luminosity: 'luminosity',
+};
+const NEUTRAL = { exposure: 0, contrast: 0, saturation: 0, warmth: 0 };
+
+// doc is plain JSON. Pixels live in blobs under ids that are never rewritten, so undo is a list of JSON strings.
+let doc = null, sel = null, tool = null, scope = 'layer';
+let undo = [], redo = [], last = '';
+const blobs = new Map(); // id -> { buf, type } for a photo, { m, w, h } for a mask
+const px = new Map();    // photo id -> ImageData at proxy size
+const cur = () => doc.layers.find(l => l.id === sel);
+
+// ---------- storage ----------
+const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+const done = t => new Promise((ok, no) => { t.oncomplete = ok; t.onabort = t.onerror = () => no(t.error); });
+const range = pid => IDBKeyRange.bound([pid], [pid, []]);
+const db = new Promise((ok, no) => {
+  const r = indexedDB.open('strata', 1); // the app's first name; renaming this would lose saved projects
+  r.onupgradeneeded = () => {
+    r.result.createObjectStore('projects', { keyPath: 'id' });
+    r.result.createObjectStore('blobs');
+  };
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+db.catch(() => toast('Projects can’t be saved in this browser. Is private browsing on?'));
+
+let saveTimer, saving = Promise.resolve();
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(save, 600); }
+/** Resolves true once everything up to now is stored. */
+function save() {
+  clearTimeout(saveTimer);
+  saving = saving.then(write).then(() => true, e => {
+    console.error(e);
+    toast(e?.name === 'QuotaExceededError' ? 'Not saved: this phone is out of storage.' : 'Couldn’t save this project.');
+    return false;
+  });
+  return saving;
+}
+async function write() {
+  if (!doc) return;
+  const d = JSON.parse(last), ids = new Set(d.layers.flatMap(l => l.mask ? [l.src, l.mask] : [l.src]));
+  const k = 320 / Math.max(d.w, d.h), c = canvas(d.w * k, d.h * k);
+  compose(c.getContext('2d'), k, d);
+  const thumb = c.toDataURL();
+  const t = (await db).transaction(['projects', 'blobs'], 'readwrite'), end = done(t), store = t.objectStore('blobs');
+  t.objectStore('projects').put({ id: d.id, updated: Date.now(), thumb, doc: d });
+  store.getAllKeys(range(d.id)).onsuccess = e => {
+    const have = new Set(e.target.result.map(key => key[1]));
+    for (const id of ids) if (!have.has(id)) store.put(blobs.get(id), [d.id, id]);
+    for (const id of have) if (!ids.has(id)) store.delete([d.id, id]);
+  };
+  await end;
+}
+addEventListener('visibilitychange', () => { if (document.hidden && doc) save(); });
+
+// ---------- history ----------
+function commit() {
+  const now = JSON.stringify(doc);
+  if (now === last) return;
+  if (last) undo.push(last);
+  if (undo.length > 30) undo.shift();
+  last = now; redo = [];
+  prune(); saveSoon(); strip(); render();
+}
+function step(from, to) {
+  if (!from.length) return;
+  to.push(last);
+  last = from.pop();
+  doc = JSON.parse(last);
+  if (!cur()) sel = doc.layers.at(-1).id;
+  if (tool === 'cut') openCut(true);
+  if (tool === 'crop') setTool(null);
+  layout(); saveSoon(); strip(); panel(); render();
+}
+function prune() {
+  const all = [...undo, ...redo, last].join();
+  for (const m of [blobs, px]) for (const id of m.keys()) if (!all.includes(id)) m.delete(id);
+  for (const [slot, v] of memo) if (!doc.layers.some(l => slot.endsWith(l.id))) { v.val.width = 0; memo.delete(slot); }
+}
+
+// ---------- pixels ----------
+function canvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  return c;
+}
+/** Decodes a stored photo, upright, with its long side at most max. */
+async function decode({ buf, type }, max) {
+  const url = URL.createObjectURL(new Blob([buf], { type })), img = new Image();
+  try {
+    img.src = url;
+    await img.decode();
+    const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = canvas(img.naturalWidth * k, img.naturalHeight * k), x = c.getContext('2d', { willReadFrequently: true });
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(img, 0, 0, c.width, c.height);
+    return { c, x, w: img.naturalWidth, h: img.naturalHeight };
+  } finally { URL.revokeObjectURL(url); }
+}
+
+const memo = new Map(); // one canvas per slot; the old one is emptied at once because iOS frees canvases late
+function cached(slot, key, make) {
+  const hit = memo.get(slot);
+  if (hit?.key === key) return hit.val;
+  if (hit) hit.val.width = 0;
+  const val = make();
+  memo.set(slot, { key, val });
+  return val;
+}
+function drop(kind) { for (const [slot, v] of memo) if (slot.startsWith(kind)) { v.val.width = 0; memo.delete(slot); } }
+function alphaCanvas({ m, w, h }, feather) {
+  const c = canvas(w, h), out = new ImageData(w, h), a = blur(m, w, h, feather);
+  for (let i = 0; i < a.length; i++) out.data[i * 4 + 3] = a[i];
+  c.getContext('2d').putImageData(out, 0, 0);
+  return c;
+}
+/** Adjustments, look and mask applied to a layer's pixels. Overwrites data. */
+function bake(l, data, masked = true) {
+  const c = canvas(data.width, data.height), x = c.getContext('2d');
+  process(data.data, l.adj, l.look);
+  x.putImageData(data, 0, 0);
+  if (masked && l.mask) {
+    x.globalCompositeOperation = 'destination-in';
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(cached('mask' + l.id, l.mask + l.feather, () => alphaCanvas(blobs.get(l.mask), l.feather)), 0, 0, c.width, c.height);
+  }
+  return c;
+}
+const copy = d => new ImageData(new Uint8ClampedArray(d.data), d.width, d.height);
+const baked = l => cached('bake' + l.id, JSON.stringify([l.src, l.mask, l.mask && l.feather, l.adj, l.look]), () => bake(l, copy(px.get(l.src))));
+const bare = l => cached('bare' + l.id, JSON.stringify([l.src, l.adj, l.look]), () => bake(l, copy(px.get(l.src)), false));
+
+function place(x, l, img, k) {
+  x.save();
+  x.imageSmoothingQuality = 'high';
+  x.globalAlpha = l.opacity;
+  x.globalCompositeOperation = MODES[l.blend];
+  x.translate(l.x * k, l.y * k);
+  x.rotate(l.rot);
+  x.scale(l.scale * k, l.scale * k);
+  x.drawImage(img, -l.w / 2, -l.h / 2, l.w, l.h);
+  x.restore();
+}
+const compose = (x, k, d = doc) => { for (const l of d.layers) if (l.visible) place(x, l, baked(l), k); };
+
+// ---------- stage ----------
+const stage = $('stage'), frame = $('frame'), view = $('view'), vx = view.getContext('2d');
+const dpr = () => Math.min(3, devicePixelRatio || 1);
+let raf = 0, cssK = 1; // cssK: screen points per document pixel
+
+function layout() {
+  if (!doc) return;
+  const W = stage.clientWidth, H = stage.clientHeight, whole = tool === 'cut';
+  cssK = Math.min((W - 24) / doc.w, (H - 16) / doc.h);
+  const w = whole ? W : doc.w * cssK, h = whole ? H : doc.h * cssK;
+  Object.assign(frame.style, { width: w + 'px', height: h + 'px', left: (W - w) / 2 + 'px', top: (H - h) / 2 + 'px' });
+  frame.classList.toggle('doc', !whole);
+  view.width = Math.round(w * dpr()); view.height = Math.round(h * dpr());
+  render();
+}
+new ResizeObserver(layout).observe(stage);
+
+function render() { raf ||= requestAnimationFrame(() => { raf = 0; paint(); }); }
+function paint() {
+  if (!doc) return;
+  vx.setTransform(1, 0, 0, 1, 0, 0);
+  vx.clearRect(0, 0, view.width, view.height);
+  $('sel').hidden = tool === 'cut' || tool === 'crop';
+  $('crop').hidden = tool !== 'crop';
+  if (tool === 'cut') {
+    const l = cur(), s = cut.s * dpr();
+    vx.setTransform(s, 0, 0, s, cut.x * dpr(), cut.y * dpr());
+    vx.drawImage(bare(l), 0, 0);
+    vx.drawImage(cut.shade, 0, 0);
+    return;
+  }
+  compose(vx, view.width / doc.w);
+  const l = cur();
+  Object.assign($('sel').style, {
+    left: l.x * cssK + 'px', top: l.y * cssK + 'px', width: l.w * l.scale * cssK + 'px', height: l.h * l.scale * cssK + 'px',
+    transform: `translate(-50%, -50%) rotate(${l.rot}rad)`,
+  });
+  if (tool === 'crop') Object.assign($('crop').style, {
+    left: crop.x * cssK + 'px', top: crop.y * cssK + 'px', width: crop.w * cssK + 'px', height: crop.h * cssK + 'px',
+  });
+}
+let flashTimer;
+function flash() {
+  $('sel').classList.add('on');
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => $('sel').classList.remove('on'), 900);
+}
+
+// ---------- gestures ----------
+const pts = new Map();
+const pos = e => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+/** How the pair of fingers moved: centre before and after, zoom and twist. */
+function pinch(a0, a1, b) {
+  const d0 = Math.hypot(a0.x - b.x, a0.y - b.y) || 1, d1 = Math.hypot(a1.x - b.x, a1.y - b.y) || 1;
+  return {
+    c0: { x: (a0.x + b.x) / 2, y: (a0.y + b.y) / 2 }, c1: { x: (a1.x + b.x) / 2, y: (a1.y + b.y) / 2 },
+    zoom: d1 / d0, turn: Math.atan2(a1.y - b.y, a1.x - b.x) - Math.atan2(a0.y - b.y, a0.x - b.x),
+  };
+}
+stage.addEventListener('pointerdown', e => {
+  if (!doc || pts.size === 2) return;
+  stage.setPointerCapture(e.pointerId);
+  const p = pos(e);
+  pts.set(e.pointerId, p);
+  if (tool === 'cut') pts.size === 1 ? strokeStart(p) : strokeStop(true);
+  else if (tool === 'crop') { if (pts.size === 1) cropStart(p); }
+  else flash();
+});
+stage.addEventListener('pointermove', e => {
+  const a0 = pts.get(e.pointerId);
+  if (!a0) return;
+  const a1 = pos(e), b = [...pts].find(([id]) => id !== e.pointerId)?.[1];
+  pts.set(e.pointerId, a1);
+  if (tool === 'crop') { if (!b) cropMove(a1); return render(); }
+  if (tool === 'cut') {
+    if (!b) return strokeMove(a1);
+    const { c0, c1, zoom } = pinch(a0, a1, b), s = clamp(cut.s * zoom, cut.fit * .5, cut.fit * 14), z = s / cut.s;
+    cut.x = c1.x + z * (cut.x - c0.x); cut.y = c1.y + z * (cut.y - c0.y); cut.s = s;
+    return render();
+  }
+  const l = cur();
+  flash();
+  if (!b) { l.x += (a1.x - a0.x) / cssK; l.y += (a1.y - a0.y) / cssK; return render(); }
+  const { c0, c1, zoom, turn } = pinch(a0, a1, b), s = clamp(l.scale * zoom, .02, 20), z = s / l.scale;
+  const ox = frame.offsetLeft, oy = frame.offsetTop;
+  const dx = l.x - (c0.x - ox) / cssK, dy = l.y - (c0.y - oy) / cssK, cos = Math.cos(turn) * z, sin = Math.sin(turn) * z;
+  l.x = (c1.x - ox) / cssK + dx * cos - dy * sin;
+  l.y = (c1.y - oy) / cssK + dx * sin + dy * cos;
+  l.scale = s; l.rot += turn;
+  render();
+});
+const lift = e => {
+  if (!pts.delete(e.pointerId) || pts.size) return;
+  if (tool === 'cut') strokeStop(false);
+  else if (tool !== 'crop') commit();
+};
+stage.addEventListener('pointerup', lift);
+stage.addEventListener('pointercancel', lift);
+// Safari zooms the page on a pinch even with touch-action set.
+addEventListener('gesturestart', e => e.preventDefault());
+
+// ---------- cut out ----------
+const cut = { smart: true, keep: true, size: 24, m: null, w: 0, h: 0, shade: null, x: 0, y: 0, s: 1, fit: 1 };
+let stroke = null;
+
+function openCut(sameView) {
+  const l = cur(), { width: w, height: h } = px.get(l.src), old = l.mask && blobs.get(l.mask);
+  if (cut.shade) cut.shade.width = 0;
+  Object.assign(cut, { w, h, m: old ? old.m.slice() : null, shade: canvas(w, h) });
+  if (!sameView) {
+    cut.s = cut.fit = Math.min((stage.clientWidth - 24) / w, (stage.clientHeight - 16) / h);
+    cut.x = (stage.clientWidth - w * cut.s) / 2; cut.y = (stage.clientHeight - h * cut.s) / 2;
+  }
+  shade({ x0: 0, y0: 0, x1: w - 1, y1: h - 1 });
+}
+/** Repaints the dark cover over the removed part, inside box b. */
+function shade(b) {
+  const w = b.x1 - b.x0 + 1, h = b.y1 - b.y0 + 1;
+  if (w < 1 || h < 1) return;
+  const out = new ImageData(w, h), d = out.data;
+  if (cut.m) for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o += 4) {
+    d[o] = 24; d[o + 1] = 20; d[o + 2] = 22;
+    d[o + 3] = (255 - cut.m[(y + b.y0) * cut.w + x + b.x0]) * .82;
+  }
+  cut.shade.getContext('2d').putImageData(out, b.x0, b.y0);
+}
+const whole = () => ({ x0: 0, y0: 0, x1: cut.w - 1, y1: cut.h - 1 });
+
+function strokeStart(p) {
+  stroke = { before: cut.m?.slice() ?? null, box: null, from: p, far: 0 };
+  if (!cut.m) { cut.m = new Uint8Array(cut.w * cut.h).fill(cut.keep ? 0 : 255); shade(whole()); }
+  dab(p);
+}
+function strokeMove(p) {
+  if (!stroke) return;
+  const { from } = stroke, d = Math.hypot(p.x - from.x, p.y - from.y), gap = cut.size / (cut.smart ? 2.5 : 5);
+  showRing(p);
+  if (d < gap) return;
+  for (let t = gap; t <= d; t += gap) dab({ x: from.x + (p.x - from.x) * t / d, y: from.y + (p.y - from.y) * t / d });
+  stroke.from = p; stroke.far += d;
+}
+function dab(p) {
+  const x = (p.x - cut.x) / cut.s, y = (p.y - cut.y) / cut.s, r = cut.size / cut.s, val = cut.keep ? 255 : 0;
+  const b = cut.smart ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
+  shade(b); showRing(p); render();
+  if (b.x0 > b.x1 || b.y0 > b.y1) return;
+  const o = stroke.box ??= b;
+  stroke.box = { x0: Math.min(o.x0, b.x0), y0: Math.min(o.y0, b.y0), x1: Math.max(o.x1, b.x1), y1: Math.max(o.y1, b.y1) };
+}
+/** Ends a stroke. If a second finger landed right away it was a pinch, so the first dabs are taken back. */
+function strokeStop(pinching) {
+  $('ring').hidden = true;
+  if (!stroke) return;
+  const { before, box, far } = stroke;
+  stroke = null;
+  if (!box || (pinching && far < 24)) { cut.m = before; shade(whole()); return render(); }
+  if (cut.smart) { fillHoles(cut.m, cut.w, box, cut.keep ? 255 : 0, (cut.size / cut.s) ** 2 * .5); shade(box); }
+  setMask(cut.m.slice());
+}
+function setMask(m) {
+  const id = m && uid();
+  if (m) blobs.set(id, { m, w: cut.w, h: cut.h });
+  cur().mask = id;
+  commit(); panel();
+}
+function showRing(p) {
+  $('ring').hidden = false;
+  Object.assign($('ring').style, { left: p.x + 'px', top: p.y + 'px', width: cut.size * 2 + 'px', height: cut.size * 2 + 'px' });
+}
+
+// ---------- crop ----------
+// shortcut: a crop can only be widened again with undo. Keep the uncropped size in doc if that is missed.
+const RATIOS = { Free: 0, '1:1': 1, '4:5': 4 / 5, '5:4': 5 / 4, '9:16': 9 / 16, '16:9': 16 / 9, '3:4': 3 / 4, '4:3': 4 / 3 };
+let crop = null;
+function setRatio(name) {
+  const q = RATIOS[name] || doc.w / doc.h, w = Math.min(doc.w, doc.h * q), h = w / q;
+  crop = { ratio: name, x: (doc.w - w) / 2, y: (doc.h - h) / 2, w, h };
+  render();
+}
+function cropStart(p) {
+  const x = (p.x - frame.offsetLeft) / cssK, y = (p.y - frame.offsetTop) / cssK, near = 32 / cssK;
+  const corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([a, b]) => ({ a, b, d: Math.hypot(x - crop.x - a * crop.w, y - crop.y - b * crop.h) }));
+  const best = corners.sort((m, n) => m.d - n.d)[0];
+  crop.grab = { x, y, start: { ...crop }, corner: best.d < near ? best : null };
+}
+function cropMove(p) {
+  const x = (p.x - frame.offsetLeft) / cssK, y = (p.y - frame.offsetTop) / cssK, { start: s, corner: c } = crop.grab;
+  const dx = x - crop.grab.x, dy = y - crop.grab.y;
+  if (!c) { crop.x = clamp(s.x + dx, 0, doc.w - s.w); crop.y = clamp(s.y + dy, 0, doc.h - s.h); return; }
+  const q = RATIOS[crop.ratio], min = Math.min(doc.w, doc.h) * .08;
+  const roomW = c.a ? doc.w - s.x : s.x + s.w, roomH = c.b ? doc.h - s.y : s.y + s.h;
+  let w = clamp(s.w + (c.a ? dx : -dx), min, roomW), h = clamp(s.h + (c.b ? dy : -dy), min, roomH);
+  if (q) { w = Math.min(Math.max(w, h * q), roomW, roomH * q); h = w / q; }
+  crop.w = w; crop.h = h;
+  crop.x = c.a ? s.x : s.x + s.w - w; crop.y = c.b ? s.y : s.y + s.h - h;
+}
+function applyCrop() {
+  for (const l of doc.layers) { l.x -= crop.x; l.y -= crop.y; }
+  doc.w = Math.max(1, Math.round(crop.w)); doc.h = Math.max(1, Math.round(crop.h));
+  setTool(null);
+  commit();
+}
+
+// ---------- panels ----------
+const targets = () => scope === 'all' ? doc.layers : [cur()];
+function el(tag, props = {}, ...kids) {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
+}
+function choices(cls, label, names, get, set) {
+  const box = el('div', { className: cls, role: 'group', ariaLabel: label });
+  const mark = () => [...box.children].forEach(b => b.ariaPressed = String(b.value === get()));
+  box.append(...names.map(name => el('button', { value: name, textContent: name, onclick: () => { set(name); mark(); } })));
+  mark();
+  return box;
+}
+function slider(label, min, max, get, set, end = commit) {
+  const out = el('output'), i = el('input', { type: 'range', min, max });
+  i.value = get(); out.textContent = i.value;
+  i.oninput = () => { set(+i.value); out.textContent = i.value; render(); };
+  i.onchange = end;
+  return el('label', { className: 'slider' }, el('span', { textContent: label }), i, out);
+}
+const scopeSwitch = () => choices('seg', 'Apply to', ['This layer', 'All layers'],
+  () => scope === 'all' ? 'All layers' : 'This layer', v => scope = v === 'All layers' ? 'all' : 'layer');
+const button = (text, onclick, className = 'quiet', disabled = false) => el('button', { textContent: text, onclick, className, disabled });
+
+const PANELS = {
+  blend: () => [
+    choices('chips', 'Blend mode', Object.keys(MODES), () => cur().blend, v => { cur().blend = v; commit(); }),
+    slider('Opacity', 0, 100, () => Math.round(cur().opacity * 100), v => cur().opacity = v / 100),
+  ],
+  adjust: () => [
+    el('div', { className: 'row' }, scopeSwitch(), button('Reset', () => { for (const l of targets()) l.adj = { ...NEUTRAL }; commit(); panel(); })),
+    ...Object.keys(NEUTRAL).map(k => slider(k[0].toUpperCase() + k.slice(1), -100, 100, () => cur().adj[k], v => { for (const l of targets()) l.adj[k] = v; })),
+  ],
+  looks: () => {
+    const row = choices('chips looks', 'Look', Object.keys(LOOKS), () => cur().look, v => { for (const l of targets()) l.look = v; commit(); });
+    const src = px.get(cur().src), small = canvas(136, 136), x = small.getContext('2d', { willReadFrequently: true });
+    const full = canvas(src.width, src.height), side = Math.min(src.width, src.height);
+    full.getContext('2d').putImageData(src, 0, 0);
+    x.drawImage(full, (src.width - side) / 2, (src.height - side) / 2, side, side, 0, 0, 136, 136);
+    full.width = 0;
+    for (const b of row.children) b.prepend(bake({ adj: cur().adj, look: b.value }, x.getImageData(0, 0, 136, 136), false));
+    return [scopeSwitch(), row];
+  },
+  cut: () => [
+    el('p', { className: 'hint', textContent: cur().mask ? 'Pinch with two fingers to zoom in.' : 'Paint over what you want to keep.' }),
+    el('div', { className: 'row' },
+      choices('seg', 'Brush', ['Smart', 'Plain'], () => cut.smart ? 'Smart' : 'Plain', v => cut.smart = v === 'Smart'),
+      choices('seg', 'Brush action', ['Keep', 'Erase'], () => cut.keep ? 'Keep' : 'Erase', v => cut.keep = v === 'Keep')),
+    slider('Size', 6, 80, () => cut.size, v => cut.size = v, null),
+    slider('Feather', 0, 40, () => cur().feather, v => cur().feather = v),
+    el('div', { className: 'row end' },
+      button('Invert', () => { setMask(cut.m.map(v => 255 - v)); openCut(true); }, 'quiet', !cur().mask),
+      button('Reset', () => { setMask(null); openCut(true); }, 'quiet', !cur().mask),
+      button('Done', () => setTool(null), 'primary')),
+  ],
+  crop: () => [
+    choices('chips', 'Shape', Object.keys(RATIOS), () => crop.ratio, setRatio),
+    el('div', { className: 'row end' }, button('Cancel', () => setTool(null)), button('Apply', applyCrop, 'primary')),
+  ],
+};
+function panel() {
+  const scroll = $('panel').querySelector('.chips')?.scrollLeft;
+  $('panel').replaceChildren(...(tool ? PANELS[tool]() : []));
+  $('panel').hidden = !tool;
+  if (scroll) $('panel').querySelector('.chips')?.scrollTo(scroll, 0);
+  for (const b of $('tools').children) b.ariaPressed = String(b.dataset.tool === tool);
+  $('layers').hidden = tool === 'cut' || tool === 'crop';
+  $('layers').querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+function setTool(t) {
+  tool = t;
+  if (t !== 'cut') drop('bare');
+  if (t === 'crop') setRatio('Free');
+  $('panel').replaceChildren();
+  panel(); layout();
+  if (t === 'cut') openCut();
+  render();
+}
+$('tools').onclick = e => { const t = e.target.closest('button')?.dataset.tool; if (t) setTool(t === tool ? null : t); };
+
+// ---------- layers ----------
+const icon = name => { const t = document.createElement('template'); t.innerHTML = `<svg class="i"><use href="#i-${name}"/></svg>`; return t.content.firstChild; };
+function strip() {
+  $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
+  $('layers').replaceChildren(...doc.layers.map((l, i) => {
+    const img = baked(l), k = 112 / Math.max(img.width, img.height), c = canvas(img.width * k, img.height * k), on = l.id === sel;
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const b = el('button', {
+      className: l.visible ? '' : 'off', ariaPressed: String(on),
+      ariaLabel: `Layer ${i + 1}${l.visible ? '' : ', hidden'}${on ? ', options' : ''}`,
+      onclick: () => { if (l.id === sel) return openMenu(); sel = l.id; strip(); panel(); render(); flash(); },
+    }, c);
+    if (on) b.append(el('span', { className: 'more' }, icon('more')));
+    return b;
+  }));
+  if (doc.layers.length < MAX_LAYERS) $('layers').append(el('button', { ariaLabel: 'Add photos', onclick: () => $('file').click() }, icon('plus')));
+}
+function openMenu() {
+  const l = cur(), i = doc.layers.indexOf(l), n = doc.layers.length;
+  const move = to => () => { doc.layers.splice(i, 1); doc.layers.splice(to, 0, l); };
+  const act = (text, fn, disabled, cls = '') => button(text, () => { $('menu').close(); fn(); commit(); panel(); }, cls, disabled);
+  $('menu').firstElementChild.replaceChildren(
+    act('Bring forward', move(i + 1), i === n - 1),
+    act('Send backward', move(i - 1), i === 0),
+    act(l.visible ? 'Hide' : 'Show', () => l.visible = !l.visible),
+    act('Duplicate', () => {
+      const twin = { ...structuredClone(l), id: uid(), x: l.x + doc.w * .04, y: l.y + doc.w * .04 };
+      doc.layers.splice(i + 1, 0, twin); sel = twin.id;
+    }, n === MAX_LAYERS),
+    act('Delete layer', () => { doc.layers.splice(i, 1); sel = doc.layers[Math.max(0, i - 1)].id; }, n === 1, 'danger'),
+  );
+  $('menu').showModal();
+}
+for (const d of document.querySelectorAll('dialog')) d.addEventListener('click', e => { if (e.target === d) d.close(); });
+
+// ---------- adding photos ----------
+$('new').onclick = $('first').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const files = [...$('file').files], room = MAX_LAYERS - (doc?.layers.length ?? 0), target = doc;
+  $('file').value = '';
+  if (!files.length) return;
+  toast('Opening…', true);
+  const got = [];
+  let failed = 0;
+  for (const f of files.slice(0, room)) {
+    try {
+      const rec = { buf: await f.arrayBuffer(), type: f.type }, { c, x, w, h } = await decode(rec, PROXY), k = Math.min(1, FULL / Math.max(w, h));
+      got.push({ rec, data: x.getImageData(0, 0, c.width, c.height), w: Math.round(w * k), h: Math.round(h * k) });
+      c.width = 0;
+    } catch (e) { console.error(e); failed++; }
+  }
+  toast(failed ? 'Some files couldn’t be opened as photos.' : files.length > room ? `A project holds ${MAX_LAYERS} photos, so the rest were left out.` : '');
+  if (!got.length || doc !== target) return;
+  if (!doc) { reset(); doc = { id: uid(), w: got[0].w, h: got[0].h, layers: [] }; }
+  for (const { rec, data, w, h } of got) {
+    const src = uid(), id = uid();
+    blobs.set(src, rec); px.set(src, data);
+    doc.layers.push({
+      id, src, w, h, mask: null, feather: 1, x: doc.w / 2, y: doc.h / 2, scale: Math.min(doc.w / w, doc.h / h), rot: 0,
+      visible: true, opacity: 1, blend: 'Normal', adj: { ...NEUTRAL }, look: 'None',
+    });
+    sel = id;
+  }
+  if (!target) showEditor();
+  commit(); panel(); flash();
+  navigator.storage?.persist?.(); // asks the browser not to clear projects
+};
+
+// ---------- screens ----------
+function reset() {
+  undo = []; redo = []; last = ''; tool = null; doc = null;
+  blobs.clear(); px.clear();
+  drop('');
+}
+function showEditor() { $('home').hidden = true; $('editor').hidden = false; panel(); layout(); }
+async function openProject(id) {
+  toast('Opening…', true);
+  try {
+    const t = (await db).transaction(['projects', 'blobs']), store = t.objectStore('blobs');
+    const [p, keys, vals] = await Promise.all([req(t.objectStore('projects').get(id)), req(store.getAllKeys(range(id))), req(store.getAll(range(id)))]);
+    reset();
+    keys.forEach((k, i) => blobs.set(k[1], vals[i]));
+    for (const src of new Set(p.doc.layers.map(l => l.src))) {
+      const { c, x } = await decode(blobs.get(src), PROXY);
+      px.set(src, x.getImageData(0, 0, c.width, c.height));
+      c.width = 0;
+    }
+    doc = p.doc; last = JSON.stringify(doc); sel = doc.layers.at(-1).id;
+    strip(); showEditor(); toast('');
+  } catch (e) { console.error(e); reset(); toast('Couldn’t open that project.'); }
+}
+$('back').onclick = async () => {
+  if (tool === 'cut' || tool === 'crop') setTool(null);
+  if (!await save() && !confirm('The latest changes aren’t saved. Leave anyway?')) return;
+  reset();
+  $('editor').hidden = true; $('home').hidden = false;
+  home();
+};
+async function home() {
+  const all = (await req((await db).transaction('projects').objectStore('projects').getAll())).sort((a, b) => b.updated - a.updated);
+  $('list').replaceChildren(...all.map(p => {
+    const when = new Date(p.updated).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const del = el('button', { className: 'del', ariaLabel: `Delete project from ${when}`, onclick: () => remove(p.id) }, icon('del'));
+    return el('div', { className: 'card' }, el('button', { className: 'open', ariaLabel: `Open project from ${when}`, onclick: () => openProject(p.id) }, el('img', { src: p.thumb, alt: '' }), el('time', { textContent: when })), del);
+  }));
+  $('list').hidden = $('new').hidden = !all.length;
+  $('empty').hidden = !!all.length;
+}
+async function remove(id) {
+  if (!confirm('Delete this project? This can’t be undone.')) return;
+  const t = (await db).transaction(['projects', 'blobs'], 'readwrite'), end = done(t);
+  t.objectStore('projects').delete(id); t.objectStore('blobs').delete(range(id));
+  await end.catch(() => toast('Couldn’t delete that project.'));
+  home();
+}
+$('undo').onclick = () => step(undo, redo);
+$('redo').onclick = () => step(redo, undo);
+
+let toastTimer;
+function toast(text, stay) {
+  clearTimeout(toastTimer);
+  $('toast').textContent = text;
+  if (text && !stay) toastTimer = setTimeout(() => $('toast').textContent = '', 4000);
+}
+
+// ---------- export ----------
+let file = null;
+async function flatten() {
+  const c = canvas(doc.w, doc.h), x = c.getContext('2d', { willReadFrequently: true });
+  for (const l of doc.layers) {
+    if (!l.visible) continue;
+    // One photo at a time, with the editing copies let go: all of them together would run an iPhone out of canvas memory.
+    drop('');
+    const p = await decode(blobs.get(l.src), FULL), img = bake(l, p.x.getImageData(0, 0, p.c.width, p.c.height));
+    p.c.width = 0;
+    place(x, l, img, 1);
+    img.width = 0;
+  }
+  let clear = false;
+  for (let y = 0; y < c.height && !clear; y += 256) {
+    const d = x.getImageData(0, y, c.width, Math.min(256, c.height - y)).data;
+    for (let i = 3; i < d.length; i += 4) if (d[i] < 250) { clear = true; break; }
+  }
+  const blob = await new Promise(ok => c.toBlob(ok, clear ? 'image/png' : 'image/jpeg', .95));
+  const size = `${c.width} × ${c.height}`;
+  c.width = 0;
+  if (!blob) throw new Error('toBlob returned nothing');
+  return { file: new File([blob], `picmix-${Date.now()}.${clear ? 'png' : 'jpg'}`, { type: blob.type }), size, clear };
+}
+$('share').onclick = async () => {
+  if (!doc.layers.some(l => l.visible)) return toast('Every layer is hidden.');
+  if (tool) setTool(null);
+  $('share').disabled = true;
+  toast('Making the full-size picture…', true);
+  await new Promise(ok => setTimeout(ok, 50)); // lets the message appear first
+  try {
+    const r = await flatten();
+    file = r.file;
+    const img = $('out').querySelector('img');
+    URL.revokeObjectURL(img.src);
+    img.src = URL.createObjectURL(file);
+    $('out').querySelector('.hint').textContent = `${r.size}, ${r.clear ? 'PNG with a see-through background' : 'JPEG'}`;
+    toast('');
+    $('out').showModal();
+  } catch (e) { console.error(e); toast('Couldn’t make the picture. Try again with fewer layers.'); }
+  $('share').disabled = false;
+};
+// Sharing needs a fresh tap, which is why it is a second button.
+$('out-go').onclick = async () => {
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') toast('Couldn’t share. Press and hold the picture to save it.'); }
+    return;
+  }
+  el('a', { href: $('out').querySelector('img').src, download: file.name }).click();
+};
+$('out-close').onclick = () => $('out').close();
+
+home().catch(() => { $('empty').hidden = false; });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PicMix</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Layer, cut out and blend photos.">
+<meta name="theme-color" content="#151516">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PicMix">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+:root {
+  --bg: #151516; --panel: #1f1f21; --raised: #2d2d30; --line: #3a3a3e;
+  --text: #f2f1ee; --dim: #a5a4a0; --accent: #ff8a5c; --on-accent: #26100a;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; background: var(--bg); overscroll-behavior: none; }
+body {
+  position: fixed; inset: 0; overflow: hidden; color: var(--text);
+  font: 15px/1.35 -apple-system, system-ui, sans-serif;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; min-width: 44px; min-height: 44px; touch-action: manipulation; }
+button:disabled { opacity: .35; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; display: block; margin: auto; }
+.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; border-radius: 12px; padding: 0 20px; }
+.quiet { background: var(--raised); border-radius: 12px; padding: 0 16px; }
+
+#home, #editor { position: absolute; inset: 0; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
+#home header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; }
+#home h1 { font-size: 30px; letter-spacing: -.02em; margin: 0; }
+#list { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; align-content: start; padding: 8px 20px calc(24px + env(safe-area-inset-bottom)); }
+.card { position: relative; }
+.card .open { width: 100%; text-align: left; }
+.card img { width: 100%; aspect-ratio: 1; object-fit: contain; background: var(--panel); border-radius: 12px; display: block; }
+.card time { display: block; padding: 6px 48px 0 2px; color: var(--dim); font-size: 13px; }
+.card .del { position: absolute; right: 0; bottom: -10px; color: var(--dim); }
+#empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 18px; padding: 0 40px 15vh; text-align: center; color: var(--dim); }
+#empty p { margin: 0; max-width: 26ch; font-size: 17px; }
+
+#bar { display: flex; align-items: center; padding: 2px 8px; }
+#bar .gap { flex: 1; }
+#stage { flex: 1; min-height: 0; position: relative; overflow: hidden; touch-action: none; }
+#frame { position: absolute; }
+#view { display: block; width: 100%; height: 100%; }
+#frame.doc #view { background: repeating-conic-gradient(#2a2a2c 0 25%, #222224 0 50%) 0 0 / 20px 20px; }
+#sel { position: absolute; border: 1.5px solid var(--accent); pointer-events: none; opacity: 0; transition: opacity .25s; }
+#sel.on { opacity: 1; }
+#crop { position: absolute; box-shadow: 0 0 0 9999px rgb(0 0 0 / .6); border: 1px solid #fff; pointer-events: none; }
+#crop i { position: absolute; width: 20px; height: 20px; border: 0 solid #fff; }
+#crop i:nth-child(1) { left: -2px; top: -2px; border-width: 4px 0 0 4px; }
+#crop i:nth-child(2) { right: -2px; top: -2px; border-width: 4px 4px 0 0; }
+#crop i:nth-child(3) { left: -2px; bottom: -2px; border-width: 0 0 4px 4px; }
+#crop i:nth-child(4) { right: -2px; bottom: -2px; border-width: 0 4px 4px 0; }
+#ring { position: absolute; border: 1.5px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / .5); pointer-events: none; transform: translate(-50%, -50%); }
+
+#dock { background: var(--panel); padding-bottom: env(safe-area-inset-bottom); }
+#dock > * { max-width: 560px; margin-inline: auto; }
+#panel { padding: 12px 16px 4px; display: grid; gap: 8px; }
+.row { display: flex; gap: 8px; align-items: center; }
+.row.end { justify-content: space-between; }
+.chips { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; margin: 0 -16px; padding: 2px 16px; }
+.chips::-webkit-scrollbar { display: none; }
+.chips button { flex: none; padding: 0 14px; border-radius: 12px; background: var(--raised); }
+.seg { display: flex; flex: 1; background: var(--raised); border-radius: 12px; }
+.seg button { flex: 1; border-radius: 12px; padding: 0 10px; }
+.chips [aria-pressed=true], .seg [aria-pressed=true] { background: var(--text); color: #151516; font-weight: 600; }
+.looks button { background: none; padding: 0; width: 68px; color: var(--dim); font-size: 13px; }
+.looks canvas { width: 68px; height: 68px; object-fit: cover; border-radius: 12px; display: block; margin-bottom: 4px; }
+.looks [aria-pressed=true] { background: none; color: var(--text); }
+.looks [aria-pressed=true] canvas { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+.looks.chips { padding-top: 6px; }
+.slider { display: grid; grid-template-columns: 82px 1fr 40px; align-items: center; gap: 10px; min-height: 44px; }
+.slider output { text-align: right; color: var(--dim); font-variant-numeric: tabular-nums; }
+input[type=range] { width: 100%; height: 44px; margin: 0; accent-color: var(--accent); touch-action: none; }
+.hint { margin: 0; color: var(--dim); font-size: 14px; }
+
+#layers { display: flex; gap: 10px; padding: 12px 16px 4px; overflow-x: auto; scrollbar-width: none; scroll-padding: 0 82px 0 16px; }
+#layers button { position: relative; width: 56px; height: 56px; flex: none; border-radius: 12px; background: var(--raised); }
+#layers [aria-label="Add photos"] { position: sticky; right: 0; box-shadow: 0 0 0 16px var(--panel); }
+#layers canvas { width: 100%; height: 100%; object-fit: contain; border-radius: 12px; display: block; }
+#layers .off canvas { opacity: .25; }
+#layers [aria-pressed=true] { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+#layers .more { position: absolute; right: 3px; bottom: 3px; background: var(--accent); color: var(--on-accent); border-radius: 7px; width: 22px; height: 15px; }
+#layers .more svg { width: 16px; height: 15px; stroke-width: 3; }
+#tools { display: flex; padding: 4px 8px; }
+#tools button { flex: 1; font-size: 12px; color: var(--dim); min-height: 54px; border-radius: 12px; }
+#tools button svg { margin-bottom: 3px; }
+#tools [aria-pressed=true] { color: var(--accent); }
+
+dialog { border: 0; color: var(--text); background: var(--panel); border-radius: 20px; padding: 20px; width: min(420px, calc(100vw - 24px)); margin: auto auto calc(12px + env(safe-area-inset-bottom)); }
+dialog::backdrop { background: rgb(0 0 0 / .55); }
+dialog h2 { font-size: 18px; margin: 0 0 12px; }
+#menu .acts { display: grid; gap: 8px; }
+#menu .acts button { background: var(--raised); border-radius: 12px; text-align: left; padding: 0 16px; }
+#menu .danger { color: #ff9a8f; }
+#out img { display: block; max-width: 100%; max-height: 50vh; margin: 0 auto 12px; border-radius: 8px; -webkit-touch-callout: default; -webkit-user-select: auto; user-select: auto; }
+#out .row button { flex: 1; }
+#out .hint { margin-bottom: 14px; }
+#toast { position: absolute; left: 50%; top: calc(60px + env(safe-area-inset-top)); transform: translateX(-50%); background: var(--text); color: #151516; padding: 10px 16px; border-radius: 12px; width: max-content; max-width: calc(100vw - 40px); z-index: 5; }
+#toast:empty { display: none; }
+@media (max-height: 560px) { #layers { display: none; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 5L4 9l4 4M4 9h10a5.5 5.5 0 010 11h-4"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M16 5l4 4-4 4M20 9H10a5.5 5.5 0 000 11h4"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3.5M8 7l4-3.5L16 7M7 11H5.5v9.5h13V11H17"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
+  <symbol id="i-del" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.5h4V7M7 7l.8 12.5h8.4L17 7"/></symbol>
+  <symbol id="i-cut" viewBox="0 0 24 24"><circle cx="6.5" cy="7" r="2.8"/><circle cx="6.5" cy="17" r="2.8"/><path d="M9 8.6L20 16M9 15.4L20 8"/></symbol>
+  <symbol id="i-blend" viewBox="0 0 24 24"><circle cx="9" cy="12" r="6"/><circle cx="15" cy="12" r="6"/></symbol>
+  <symbol id="i-adjust" viewBox="0 0 24 24"><path d="M4 8h8M17 8h3M4 16h3M12 16h8"/><circle cx="14.5" cy="8" r="2.3"/><circle cx="9.5" cy="16" r="2.3"/></symbol>
+  <symbol id="i-looks" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4v16M12 8h7M12 12h8M12 16h7"/></symbol>
+  <symbol id="i-crop" viewBox="0 0 24 24"><path d="M7 3v14h14M3 7h14v14"/></symbol>
+</svg>
+
+<main id="home">
+  <header><h1>PicMix</h1><button id="new" class="primary">New</button></header>
+  <div id="list"></div>
+  <div id="empty" hidden>
+    <p>Pick up to ten photos to stack, cut out and blend.</p>
+    <button id="first" class="primary">Choose photos</button>
+  </div>
+</main>
+
+<main id="editor" hidden>
+  <div id="bar">
+    <button id="back" aria-label="Projects"><svg class="i"><use href="#i-back"/></svg></button>
+    <span class="gap"></span>
+    <button id="undo" aria-label="Undo"><svg class="i"><use href="#i-undo"/></svg></button>
+    <button id="redo" aria-label="Redo"><svg class="i"><use href="#i-redo"/></svg></button>
+    <span class="gap"></span>
+    <button id="share" aria-label="Share"><svg class="i"><use href="#i-share"/></svg></button>
+  </div>
+  <div id="stage">
+    <div id="frame" class="doc">
+      <canvas id="view" role="img" aria-label="Your picture"></canvas>
+      <div id="sel"></div>
+      <div id="crop" hidden><i></i><i></i><i></i><i></i></div>
+    </div>
+    <div id="ring" hidden></div>
+  </div>
+  <div id="dock">
+    <div id="panel" hidden></div>
+    <div id="layers" role="group" aria-label="Layers"></div>
+    <div id="tools" role="group" aria-label="Tools">
+      <button data-tool="cut"><svg class="i"><use href="#i-cut"/></svg>Cut Out</button>
+      <button data-tool="blend"><svg class="i"><use href="#i-blend"/></svg>Blend</button>
+      <button data-tool="adjust"><svg class="i"><use href="#i-adjust"/></svg>Adjust</button>
+      <button data-tool="looks"><svg class="i"><use href="#i-looks"/></svg>Looks</button>
+      <button data-tool="crop"><svg class="i"><use href="#i-crop"/></svg>Crop</button>
+    </div>
+  </div>
+</main>
+
+<dialog id="menu" aria-label="Layer options"><div class="acts"></div></dialog>
+<dialog id="out" aria-labelledby="out-title">
+  <h2 id="out-title">Your picture</h2>
+  <img alt="Finished picture">
+  <p class="hint"></p>
+  <div class="row"><button class="quiet" id="out-close">Close</button><button class="primary" id="out-go">Share or save</button></div>
+</dialog>
+<div id="toast" role="status"></div>
+<input id="file" type="file" accept="image/*" multiple hidden>
+<script type="module" src="app.js"></script>
+</body>
+</html>
