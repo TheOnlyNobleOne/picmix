@@ -587,6 +587,69 @@ function strip() {
   }));
   if (doc.layers.length < MAX_LAYERS) $('layers').append(el('button', { ariaLabel: 'Add photos', onclick: () => $('file').click() }, icon('plus')));
 }
+// Hold a layer's picture, then slide it along the row to change what is in front. A quick swipe still scrolls the row.
+const row = $('layers'), SLOT = 66; // one picture and the gap beside it
+let held = null;
+row.addEventListener('pointerdown', e => {
+  if (!e.isPrimary) return;
+  letGo();
+  const b = e.target.closest('[aria-pressed]');
+  if (!b || e.button) return;
+  const from = [...row.children].indexOf(b);
+  held = { b, from, at: from, x: e.clientX, x0: e.clientX, y0: e.clientY, scroll: row.scrollLeft, timer: setTimeout(pickUp, 250, e.pointerId) };
+});
+row.addEventListener('pointermove', e => {
+  if (!held || !e.isPrimary) return;
+  held.x = e.clientX;
+  const far = Math.hypot(e.clientX - held.x0, e.clientY - held.y0) > 6;
+  if (!held.up) {
+    if (!far) return;
+    if (e.pointerType !== 'mouse') return letGo(); // a swipe
+    pickUp(e.pointerId);
+  }
+  held.far ||= far;
+  slide();
+});
+row.addEventListener('pointerup', e => { if (e.isPrimary) letGo(); });
+row.addEventListener('pointercancel', e => { if (e.isPrimary) letGo(); });
+row.addEventListener('touchmove', e => { if (held?.up) e.preventDefault(); }, { passive: false }); // or the row would scroll instead
+function pickUp(pointer) {
+  clearTimeout(held.timer);
+  held.up = true;
+  held.b.setPointerCapture(pointer);
+  held.b.classList.add('held');
+  requestAnimationFrame(creep);
+}
+/** Keeps a long row scrolling while the finger waits at either end. */
+function creep() {
+  if (!held?.up) return;
+  if (!doc || !held.b.isConnected) { held = null; return; }
+  if (held.far) {
+    const { left, right } = row.getBoundingClientRect();
+    row.scrollLeft += held.x < left + 40 ? -6 : held.x > right - 90 ? 6 : 0;
+    slide();
+  }
+  requestAnimationFrame(creep);
+}
+function slide() {
+  const { b, from } = held, dx = clamp(held.x - held.x0 + row.scrollLeft - held.scroll, -from * SLOT, (doc.layers.length - 1 - from) * SLOT);
+  const to = from + Math.round(dx / SLOT);
+  b.style.translate = dx - (to - from) * SLOT + 'px';
+  if (to === held.at) return;
+  doc.layers.splice(to, 0, doc.layers.splice(held.at, 1)[0]);
+  // The neighbours step over it: taking the held picture itself out of the page would end the touch.
+  for (; held.at < to; held.at++) b.before(b.nextElementSibling);
+  for (; held.at > to; held.at--) b.after(b.previousElementSibling);
+  render();
+}
+function letGo() {
+  if (!held) return;
+  const { b, from, at, far, timer } = held;
+  held = null;
+  clearTimeout(timer);
+  b.classList.remove('held');
+  if (far) at === from ? strip() : commit(); // both put in new buttons, so letting go doesn't count as a tap
+}
 function pick(id) { sel = id; strip(); panel(); render(); toast(id ? '' : 'No layer selected. Pinch to zoom, drag to look around.'); }
 let was = null; // the layer to go back to
 $('zoom').onclick = () => {
