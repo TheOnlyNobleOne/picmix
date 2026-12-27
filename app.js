@@ -1,4 +1,4 @@
-import { LOOKS, process, blur, blurNear, halve, plainDab, smartDab, fillHoles, pull, tapFill, fillGap, patchIn } from './engine.js';
+import { LOOKS, process, blur, blurNear, halve, plainDab, smartDab, fillHoles, pull, tapFill } from './engine.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -21,7 +21,7 @@ let undo = [], redo = [], last = '';
 const blobs = new Map(); // id -> { buf, type } for a photo, { m, w, h } for a mask
 const px = new Map();    // photo id -> ImageData at proxy size
 const cur = () => doc.layers.find(l => l.id === sel);
-const alone = () => tool === 'cut' || tool === 'fix'; // the tools that show one photo upright, to paint on
+const alone = () => tool === 'cut'; // the tool that shows one photo upright, to paint on
 
 // ---------- storage ----------
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -79,7 +79,7 @@ function commit() {
   if (undo.length > 30) undo.shift();
   last = now; redo = [];
   prune();
-  while (undo.length && px.size > 20) { undo.shift(); prune(); } // every Remove leaves a whole photo behind for undo
+  while (undo.length && px.size > 20) { undo.shift(); prune(); } // a deleted photo stays whole for undo
   saveSoon(); strip(); render();
 }
 function step(from, to) {
@@ -216,7 +216,10 @@ function paint() {
     if (cut.stale) reshade();
     const l = cur(), s = cut.s * dpr();
     vx.setTransform(l.flip ? -s : s, 0, 0, s, cut.x * dpr() + (l.flip ? cut.w * s : 0), cut.y * dpr());
-    tool === 'cut' ? behindCut(l) : vx.drawImage(baked(l), 0, 0);
+    behindCut(l);
+    vx.globalAlpha = GHOST;
+    vx.drawImage(cut.photo, 0, 0);
+    vx.globalAlpha = 1;
     vx.drawImage(cut.shade, 0, 0);
     return;
   }
@@ -315,6 +318,7 @@ stage.addEventListener('pointermove', e => {
     cam = { z: cam.z * z, x: c1.x - X + z * (cam.x - c0.x + X), y: c1.y - Y + z * (cam.y - c0.y + Y) };
     aim(); return render();
   }
+  if (tool) return; // a tool is open: the layers stay where they are
   flash();
   if (free?.l !== l) free = { l, x: l.x, y: l.y, rot: l.rot };
   if (!b) { free.x += (a1.x - a0.x) / cssK; free.y += (a1.y - a0.y) / cssK; return settle(l); }
@@ -340,10 +344,10 @@ addEventListener('gesturestart', e => e.preventDefault());
 // ---------- cut out ----------
 const cut = { brush: 'Smart', keep: true, size: 24, range: 40, m: null, w: 0, h: 0, photo: null, shade: null, stale: null, x: 0, y: 0, s: 1, fit: 1 };
 let stroke = null;
-const smart = () => tool === 'cut' && cut.brush === 'Smart', magic = () => tool === 'cut' && cut.brush === 'Magic';
-const paints = () => tool === 'fix' || cut.keep ? 255 : 0;
+const smart = () => cut.brush === 'Smart', magic = () => cut.brush === 'Magic';
+const paints = () => cut.keep ? 255 : 0;
 
-/** A copy of the layer's cut-out at w x h. Remove can leave a photo's editing copy one pixel off the size its cut-out was made for. */
+/** A copy of the layer's cut-out at w x h. The Remove tool there once was could leave a photo's editing copy one pixel off the size its cut-out was made for. */
 function maskAt(l, w, h) {
   const old = l.mask && blobs.get(l.mask);
   return !old ? null : old.w === w && old.h === h ? old.m.slice()
@@ -351,12 +355,8 @@ function maskAt(l, w, h) {
 }
 function openCut(sameView) {
   const l = cur(), { width: w, height: h } = px.get(l.src);
-  if (cut.shade) cut.shade.width = 0;
-  Object.assign(cut, { w, h, m: null, photo: null, shade: canvas(w, h) });
-  if (tool === 'cut') {
-    cut.m = maskAt(l, w, h); cut.photo = own(l);
-    process(cut.photo.data, l.adj, l.look);
-  }
+  if (cut.shade) cut.shade.width = cut.photo.width = 0;
+  Object.assign(cut, { w, h, m: maskAt(l, w, h), photo: bake({ adj: l.adj, look: l.look }, own(l)), shade: canvas(w, h) });
   if (!sameView) {
     cut.s = cut.fit = Math.min((stage.clientWidth - 24) / w, (stage.clientHeight - 16) / h);
     cut.x = (stage.clientWidth - w * cut.s) / 2; cut.y = (stage.clientHeight - h * cut.s) / 2;
@@ -369,22 +369,16 @@ function shade(b) {
   if (b.x0 <= b.x1 && b.y0 <= b.y1) cut.stale = join(cut.stale, b);
   render();
 }
-const GHOST = .2; // how much still shows of what is cut away, so it can be found and painted back
-/** Paints the photo as cut out so far, or the colour over what Remove will take out, wherever that changed. */
+const GHOST = .15; // how much of the photo shows while it is cut out, so the layers behind it can be seen
+const TINT = Uint32Array.from({ length: 256 }, (_, v) => (255 - v) * .35 + .5 << 24 | 0x5c8aff); // orange over what is cut away
+/** Paints the tint over what is cut away, wherever that changed. */
 function reshade() {
-  const { m, w, h, photo } = cut, fix = tool === 'fix', x = cut.shade.getContext('2d');
-  const b = m && !fix ? blurNear(m, w, h, cut.stale, cur().feather) : { ...cut.stale, a: null };
+  const { m, w, h } = cut, x = cut.shade.getContext('2d');
+  const b = m && blurNear(m, w, h, cut.stale, cur().feather);
   cut.stale = null;
-  if (!m) return fix ? x.clearRect(0, 0, w, h) : x.putImageData(photo, 0, 0);
+  if (!m) return x.clearRect(0, 0, w, h);
   const bw = b.x1 - b.x0 + 1, out = new ImageData(bw, b.y1 - b.y0 + 1), o = new Uint32Array(out.data.buffer);
-  if (fix) for (let j = 0; j < o.length; j++) o[j] = m[((j / bw | 0) + b.y0) * w + j % bw + b.x0] * .65 + .5 << 24 | 0x5c8aff; // orange, blue byte first
-  else {
-    const p = new Uint32Array(photo.data.buffer), alpha = Uint8Array.from({ length: 256 }, (_, v) => 255 * GHOST + v * (1 - GHOST) + .5);
-    for (let y = b.y0, j = 0; y <= b.y1; y++) for (let i = y * w + b.x0, end = i + bw; i < end; i++, j++) {
-      const v = p[i], a = v >>> 24;
-      o[j] = (a === 255 ? alpha[b.a[j]] : alpha[b.a[j]] * a / 255 + .5) << 24 | v & 0xffffff;
-    }
-  }
+  for (let j = 0; j < o.length; j++) o[j] = TINT[b.a[j]];
   x.putImageData(out, b.x0, b.y0);
 }
 const whole = () => ({ x0: 0, y0: 0, x1: cut.w - 1, y1: cut.h - 1 });
@@ -430,7 +424,6 @@ function strokeStop(pinching) {
     return setMask(cut.m.slice());
   }
   if (!box || (pinching && far < 24)) { cut.m = before; return shade(whole()); }
-  if (tool === 'fix') return panel();
   if (smart()) { fillHoles(cut.m, cut.w, box, paints(), (cut.size / cut.s) ** 2 * .5); shade(box); }
   setMask(cut.m.slice());
 }
@@ -443,47 +436,6 @@ function setMask(m) {
 function showRing(p) {
   $('ring').hidden = false;
   Object.assign($('ring').style, { left: p.x + 'px', top: p.y + 'px', width: cut.size * 2 + 'px', height: cut.size * 2 + 'px' });
-}
-
-// ---------- remove ----------
-/** Replaces the painted part of the photo with what is around it, at full size, as a new photo. */
-async function removeObject() {
-  const l = cur(), { w, h, m } = cut, { data } = px.get(l.src), shown = maskAt(l, w, h);
-  let x0 = w, y0 = h, x1 = -1, y1 = -1, full;
-  for (let i = 0; i < m.length; i++) if (m[i]) { const x = i % w, y = i / w | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
-  if (x1 < 0) return;
-  const pad = Math.max(48, x1 - x0, y1 - y0);
-  x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(w, x1 + pad + 1); y1 = Math.min(h, y1 + pad + 1);
-  const bw = x1 - x0, bh = y1 - y0, part = new Uint8ClampedArray(bw * bh * 4), gap = new Uint8Array(bw * bh);
-  for (let y = 0; y < bh; y++) {
-    const i = (y + y0) * w + x0;
-    part.set(data.subarray(i * 4, (i + bw) * 4), y * bw * 4);
-    for (let x = 0; x < bw; x++) gap[y * bw + x] = m[i + x] ? 1 : shown && shown[i + x] < 255 ? 2 : 0;
-  }
-  pts.clear();
-  $('editor').inert = true;
-  toast('Removing…', true);
-  await new Promise(ok => setTimeout(ok, 50)); // lets the message appear first
-  try {
-    const fill = fillGap(part, bw, bh, gap);
-    if (!fill) return toast('That’s too much to fill. Leave more of the photo around it.');
-    drop(); // the full-size copy needs the room
-    full = await decode(blobs.get(l.src), FULL);
-    const kx = full.c.width / w, ky = full.c.height / h, X = Math.round(x0 * kx), Y = Math.round(y0 * ky);
-    const d = full.x.getImageData(X, Y, Math.round(x1 * kx) - X, Math.round(y1 * ky) - Y);
-    patchIn(d.data, d.width, d.height, fill);
-    full.x.putImageData(d, X, Y);
-    // shortcut: every Remove saves the photo as a JPEG again, which loses a trace of detail. Store only the patch if that ever shows.
-    const blob = await new Promise(ok => full.c.toBlob(ok, clearIn(data) ? 'image/png' : 'image/jpeg', .95));
-    if (!blob) throw new Error('toBlob returned nothing');
-    full.c.width = 0;
-    const src = uid(), rec = { buf: await blob.arrayBuffer(), type: blob.type }, { c, x } = await decode(rec, PROXY);
-    blobs.set(src, rec); px.set(src, x.getImageData(0, 0, c.width, c.height));
-    c.width = 0;
-    l.src = src;
-    commit(); openCut(true); panel(); toast('');
-  } catch (e) { console.error(e); toast('Couldn’t remove that. Try a smaller area.'); render(); }
-  finally { $('editor').inert = false; if (full) full.c.width = 0; }
 }
 
 // ---------- crop ----------
@@ -544,13 +496,16 @@ const scopeSwitch = () => choices('seg', 'Apply to', ['This layer', 'All layers'
   () => scope === 'all' ? 'All layers' : 'This layer', v => scope = v === 'All layers' ? 'all' : 'layer');
 const button = (text, onclick, className = 'quiet', disabled = false) => el('button', { textContent: text, onclick, className, disabled });
 
+const doneButton = () => button('Done', () => setTool(null), 'primary');
+
 const PANELS = {
   blend: () => [
     choices('chips', 'Blend mode', Object.keys(MODES), () => cur().blend, v => { cur().blend = v; commit(); }),
     slider('Opacity', 0, 100, () => Math.round(cur().opacity * 100), v => cur().opacity = v / 100),
+    doneButton(),
   ],
   adjust: () => [
-    el('div', { className: 'row' }, scopeSwitch(), button('Reset', () => { for (const l of targets()) l.adj = { ...NEUTRAL }; commit(); panel(); })),
+    el('div', { className: 'row' }, scopeSwitch(), button('Reset', () => { for (const l of targets()) l.adj = { ...NEUTRAL }; commit(); panel(); }), doneButton()),
     ...Object.keys(NEUTRAL).map(k => slider(k[0].toUpperCase() + k.slice(1), -100, 100, () => cur().adj[k], v => { for (const l of targets()) l.adj[k] = v; if (scope === 'all') roughly(); })),
   ],
   looks: () => {
@@ -561,7 +516,7 @@ const PANELS = {
     x.drawImage(full, (src.width - side) / 2, (src.height - side) / 2, side, side, 0, 0, 136, 136);
     full.width = 0;
     for (const b of row.children) b.prepend(bake({ adj: cur().adj, look: b.value }, x.getImageData(0, 0, 136, 136)));
-    return [scopeSwitch(), row];
+    return [el('div', { className: 'row' }, scopeSwitch(), doneButton()), row];
   },
   cut: () => [
     el('p', { className: 'hint', textContent: magic() ? 'Tap a plain area, like a sky. Raise Range to take in more.' : cur().mask ? 'Pinch with two fingers to zoom in.' : 'Paint over what you want to keep.' }),
@@ -573,19 +528,11 @@ const PANELS = {
     el('div', { className: 'row end' },
       button('Invert', () => { setMask(cut.m.map(v => 255 - v)); openCut(true); }, 'quiet', !cur().mask),
       button('Reset', () => { setMask(null); openCut(true); }, 'quiet', !cur().mask),
-      button('Done', () => setTool(null), 'primary')),
-  ],
-  fix: () => [
-    el('p', { className: 'hint', textContent: 'Paint over what you want gone, a little past its edges.' }),
-    slider('Size', 6, 80, () => cut.size, v => cut.size = v, null),
-    el('div', { className: 'row end' },
-      button('Clear', () => { openCut(true); panel(); render(); }, 'quiet', !cut.m),
-      button('Done', () => setTool(null)),
-      button('Remove', removeObject, 'primary', !cut.m)),
+      doneButton()),
   ],
   crop: () => [
     choices('chips', 'Shape', Object.keys(RATIOS), () => crop.ratio, setRatio),
-    el('div', { className: 'row end' }, button('Cancel', () => setTool(null)), button('Apply', applyCrop, 'primary')),
+    el('div', { className: 'row end' }, button('Cancel', () => setTool(null)), button('Done', applyCrop, 'primary')),
   ],
 };
 function panel() {
@@ -602,7 +549,7 @@ function panel() {
 }
 function setTool(t) {
   const painted = alone();
-  tool = t; cut.m = cut.photo = null;
+  tool = t; cut.m = null;
   if (painted && !alone()) { strip(); if (behind) saveSoon(); } // both wait while a photo is shown by itself
   if (t === 'crop') { cam = { z: 1, x: 0, y: 0 }; setRatio('Free'); }
   $('panel').replaceChildren();
@@ -803,7 +750,7 @@ async function remove(id) {
   await end.catch(() => toast('Couldn’t delete that project.'));
   home();
 }
-$('undo').onclick = () => { if (tool === 'fix' && cut.m) { openCut(true); panel(); render(); } else step(undo, redo); }; // paint goes first
+$('undo').onclick = () => step(undo, redo);
 $('redo').onclick = () => step(redo, undo);
 
 let toastTimer;
