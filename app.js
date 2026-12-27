@@ -1,4 +1,4 @@
-import { LOOKS, process, blur, plainDab, smartDab, fillHoles, pull, tapFill, fillGap, patchIn } from './engine.js';
+import { LOOKS, process, blur, blurNear, halve, plainDab, smartDab, fillHoles, pull, tapFill, fillGap, patchIn } from './engine.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -21,7 +21,7 @@ let undo = [], redo = [], last = '';
 const blobs = new Map(); // id -> { buf, type } for a photo, { m, w, h } for a mask
 const px = new Map();    // photo id -> ImageData at proxy size
 const cur = () => doc.layers.find(l => l.id === sel);
-const alone = () => tool === 'cut' || tool === 'fix'; // the tools that show one photo by itself, to paint on
+const alone = () => tool === 'cut' || tool === 'fix'; // the tools that show one photo upright, to paint on
 
 // ---------- storage ----------
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -39,6 +39,7 @@ const db = new Promise((ok, no) => {
 db.catch(() => toast('Projects can’t be saved in this browser. Is private browsing on?'));
 
 let saveTimer, saving = Promise.resolve();
+let thumb = '', behind = false; // the project's little picture, and whether it still has to catch up with a cut-out
 function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(save, 600); }
 /** Resolves true once everything up to now is stored. */
 function save() {
@@ -53,9 +54,12 @@ function save() {
 async function write() {
   if (!doc) return;
   const d = JSON.parse(last), ids = new Set(d.layers.flatMap(l => l.mask ? [l.src, l.mask] : [l.src]));
-  const k = 320 / Math.max(d.w, d.h), c = canvas(d.w * k, d.h * k);
-  compose(c.getContext('2d'), k, d);
-  const thumb = c.toDataURL();
+  behind = !!thumb && alone() && !document.hidden; // drawing it between brush strokes would hold up the next one
+  if (!behind) {
+    const k = 320 / Math.max(d.w, d.h), c = canvas(d.w * k, d.h * k);
+    compose(c.getContext('2d'), k, d);
+    thumb = c.toDataURL();
+  }
   const t = (await db).transaction(['projects', 'blobs'], 'readwrite'), end = done(t), store = t.objectStore('blobs');
   t.objectStore('projects').put({ id: d.id, updated: Date.now(), thumb, doc: d });
   store.getAllKeys(range(d.id)).onsuccess = e => {
@@ -123,28 +127,40 @@ function cached(slot, key, make) {
   memo.set(slot, { key, val });
   return val;
 }
-function drop(kind) { for (const [slot, v] of memo) if (slot.startsWith(kind)) { v.val.width = 0; memo.delete(slot); } }
+function drop() { for (const v of memo.values()) v.val.width = 0; memo.clear(); }
 function alphaCanvas({ m, w, h }, feather) {
   const c = canvas(w, h), out = new ImageData(w, h), a = blur(m, w, h, feather);
   for (let i = 0; i < a.length; i++) out.data[i * 4 + 3] = a[i];
   c.getContext('2d').putImageData(out, 0, 0);
   return c;
 }
+const plain = l => l.look === 'None' && !Object.values(l.adj).some(Boolean);
 /** Adjustments, look and mask applied to a layer's pixels. Overwrites data. */
-function bake(l, data, masked = true) {
+function bake(l, data) {
   const c = canvas(data.width, data.height), x = c.getContext('2d');
   process(data.data, l.adj, l.look);
   x.putImageData(data, 0, 0);
-  if (masked && l.mask) {
+  if (l.mask) {
     x.globalCompositeOperation = 'destination-in';
     x.imageSmoothingQuality = 'high';
     x.drawImage(cached('mask' + l.id, l.mask + l.feather, () => alphaCanvas(blobs.get(l.mask), l.feather)), 0, 0, c.width, c.height);
   }
   return c;
 }
-const copy = d => new ImageData(new Uint8ClampedArray(d.data), d.width, d.height);
-const baked = l => cached('bake' + l.id, JSON.stringify([l.src, l.mask, l.mask && l.feather, l.adj, l.look]), () => bake(l, copy(px.get(l.src))));
-const bare = l => cached('bare' + l.id, JSON.stringify([l.src, l.adj, l.look]), () => bake(l, copy(px.get(l.src)), false));
+/** The photo at editing size, for process to overwrite. It is only copied when process has something to do. */
+function own(l) {
+  const d = px.get(l.src);
+  return plain(l) ? d : new ImageData(new Uint8ClampedArray(d.data), d.width);
+}
+let rough = 0; // runs while "All layers" slides: every layer is then drawn from a half-size copy, so the picture keeps up
+const halves = new Map(); // photo id -> its half-size ImageData, only while rough
+function roughly() { clearTimeout(rough); rough = setTimeout(() => { rough = 0; halves.clear(); render(); }, 250); }
+function half(l) {
+  const { data, width, height } = px.get(l.src);
+  if (!halves.has(l.src)) halves.set(l.src, halve(data, width, height));
+  return new ImageData(halves.get(l.src).slice(), Math.max(1, width >> 1));
+}
+const baked = l => cached('bake' + l.id, JSON.stringify([l.src, l.mask, l.mask && l.feather, l.adj, l.look, !!rough]), () => bake(l, rough ? half(l) : own(l)));
 
 function place(x, l, img, k) {
   x.save();
@@ -197,9 +213,10 @@ function paint() {
   $('sel').hidden = !sel || alone() || tool === 'crop';
   $('crop').hidden = tool !== 'crop';
   if (alone()) {
+    if (cut.stale) reshade();
     const l = cur(), s = cut.s * dpr();
     vx.setTransform(l.flip ? -s : s, 0, 0, s, cut.x * dpr() + (l.flip ? cut.w * s : 0), cut.y * dpr());
-    vx.drawImage(tool === 'cut' ? bare(l) : baked(l), 0, 0);
+    tool === 'cut' ? behindCut(l) : vx.drawImage(baked(l), 0, 0);
     vx.drawImage(cut.shade, 0, 0);
     return;
   }
@@ -216,6 +233,18 @@ function paint() {
   if (tool === 'crop') Object.assign($('crop').style, {
     left: crop.x * cssK + 'px', top: crop.y * cssK + 'px', width: crop.w * cssK + 'px', height: crop.h * cssK + 'px',
   });
+}
+/** The layers behind the one being cut out, where they will be. They are turned to suit the photo, which stays upright. */
+function behindCut(l) {
+  vx.save();
+  vx.scale(cut.w / l.w, cut.h / l.h);
+  vx.translate(l.w / 2, l.h / 2);
+  vx.scale(1 / (l.flip ? -l.scale : l.scale), 1 / l.scale);
+  vx.rotate(-l.rot);
+  vx.translate(-l.x, -l.y);
+  vx.beginPath(); vx.rect(0, 0, doc.w, doc.h); vx.clip();
+  compose(vx, 1, { layers: doc.layers.slice(0, doc.layers.indexOf(l)) });
+  vx.restore();
 }
 let flashTimer;
 function flash() {
@@ -309,7 +338,7 @@ stage.addEventListener('pointercancel', lift);
 addEventListener('gesturestart', e => e.preventDefault());
 
 // ---------- cut out ----------
-const cut = { brush: 'Smart', keep: true, size: 24, range: 40, m: null, w: 0, h: 0, shade: null, x: 0, y: 0, s: 1, fit: 1 };
+const cut = { brush: 'Smart', keep: true, size: 24, range: 40, m: null, w: 0, h: 0, photo: null, shade: null, stale: null, x: 0, y: 0, s: 1, fit: 1 };
 let stroke = null;
 const smart = () => tool === 'cut' && cut.brush === 'Smart', magic = () => tool === 'cut' && cut.brush === 'Magic';
 const paints = () => tool === 'fix' || cut.keep ? 255 : 0;
@@ -323,24 +352,40 @@ function maskAt(l, w, h) {
 function openCut(sameView) {
   const l = cur(), { width: w, height: h } = px.get(l.src);
   if (cut.shade) cut.shade.width = 0;
-  Object.assign(cut, { w, h, m: tool === 'cut' ? maskAt(l, w, h) : null, shade: canvas(w, h) });
+  Object.assign(cut, { w, h, m: null, photo: null, shade: canvas(w, h) });
+  if (tool === 'cut') {
+    cut.m = maskAt(l, w, h); cut.photo = own(l);
+    process(cut.photo.data, l.adj, l.look);
+  }
   if (!sameView) {
     cut.s = cut.fit = Math.min((stage.clientWidth - 24) / w, (stage.clientHeight - 16) / h);
     cut.x = (stage.clientWidth - w * cut.s) / 2; cut.y = (stage.clientHeight - h * cut.s) / 2;
   }
-  shade({ x0: 0, y0: 0, x1: w - 1, y1: h - 1 });
+  shade(whole());
 }
-/** Repaints the dark cover over the removed part, or the colour over what Remove will take out, inside box b. */
+const join = (a, b) => a ? { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) } : b;
+/** Has box b painted again with the next frame. */
 function shade(b) {
-  const w = b.x1 - b.x0 + 1, h = b.y1 - b.y0 + 1;
-  if (w < 1 || h < 1) return;
-  const out = new ImageData(w, h), d = out.data, fix = tool === 'fix', [R, G, B] = fix ? [255, 138, 92] : [24, 20, 22];
-  if (cut.m) for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o += 4) {
-    const v = cut.m[(y + b.y0) * cut.w + x + b.x0];
-    d[o] = R; d[o + 1] = G; d[o + 2] = B;
-    d[o + 3] = fix ? v * .65 : (255 - v) * .82;
+  if (b.x0 <= b.x1 && b.y0 <= b.y1) cut.stale = join(cut.stale, b);
+  render();
+}
+const GHOST = .2; // how much still shows of what is cut away, so it can be found and painted back
+/** Paints the photo as cut out so far, or the colour over what Remove will take out, wherever that changed. */
+function reshade() {
+  const { m, w, h, photo } = cut, fix = tool === 'fix', x = cut.shade.getContext('2d');
+  const b = m && !fix ? blurNear(m, w, h, cut.stale, cur().feather) : { ...cut.stale, a: null };
+  cut.stale = null;
+  if (!m) return fix ? x.clearRect(0, 0, w, h) : x.putImageData(photo, 0, 0);
+  const bw = b.x1 - b.x0 + 1, out = new ImageData(bw, b.y1 - b.y0 + 1), o = new Uint32Array(out.data.buffer);
+  if (fix) for (let j = 0; j < o.length; j++) o[j] = m[((j / bw | 0) + b.y0) * w + j % bw + b.x0] * .65 + .5 << 24 | 0x5c8aff; // orange, blue byte first
+  else {
+    const p = new Uint32Array(photo.data.buffer), alpha = Uint8Array.from({ length: 256 }, (_, v) => 255 * GHOST + v * (1 - GHOST) + .5);
+    for (let y = b.y0, j = 0; y <= b.y1; y++) for (let i = y * w + b.x0, end = i + bw; i < end; i++, j++) {
+      const v = p[i], a = v >>> 24;
+      o[j] = (a === 255 ? alpha[b.a[j]] : alpha[b.a[j]] * a / 255 + .5) << 24 | v & 0xffffff;
+    }
   }
-  cut.shade.getContext('2d').putImageData(out, b.x0, b.y0);
+  x.putImageData(out, b.x0, b.y0);
 }
 const whole = () => ({ x0: 0, y0: 0, x1: cut.w - 1, y1: cut.h - 1 });
 
@@ -368,10 +413,8 @@ function strokeMove(p) {
 function dab(p) {
   const { x, y } = spot(p), r = cut.size / cut.s, val = paints();
   const b = smart() ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
-  shade(b); showRing(p); render();
-  if (b.x0 > b.x1 || b.y0 > b.y1) return;
-  const o = stroke.box ??= b;
-  stroke.box = { x0: Math.min(o.x0, b.x0), y0: Math.min(o.y0, b.y0), x1: Math.max(o.x1, b.x1), y1: Math.max(o.y1, b.y1) };
+  shade(b); showRing(p);
+  if (b.x0 <= b.x1 && b.y0 <= b.y1) stroke.box = join(stroke.box, b);
 }
 /** Ends a stroke. If a second finger landed right away it was a pinch, so the first dabs are taken back. */
 function strokeStop(pinching) {
@@ -386,7 +429,7 @@ function strokeStop(pinching) {
     fillHoles(cut.m, cut.w, b, paints(), 64); shade(whole());
     return setMask(cut.m.slice());
   }
-  if (!box || (pinching && far < 24)) { cut.m = before; shade(whole()); return render(); }
+  if (!box || (pinching && far < 24)) { cut.m = before; return shade(whole()); }
   if (tool === 'fix') return panel();
   if (smart()) { fillHoles(cut.m, cut.w, box, paints(), (cut.size / cut.s) ** 2 * .5); shade(box); }
   setMask(cut.m.slice());
@@ -424,7 +467,7 @@ async function removeObject() {
   try {
     const fill = fillGap(part, bw, bh, gap);
     if (!fill) return toast('That’s too much to fill. Leave more of the photo around it.');
-    drop(''); // the full-size copy needs the room
+    drop(); // the full-size copy needs the room
     full = await decode(blobs.get(l.src), FULL);
     const kx = full.c.width / w, ky = full.c.height / h, X = Math.round(x0 * kx), Y = Math.round(y0 * ky);
     const d = full.x.getImageData(X, Y, Math.round(x1 * kx) - X, Math.round(y1 * ky) - Y);
@@ -508,7 +551,7 @@ const PANELS = {
   ],
   adjust: () => [
     el('div', { className: 'row' }, scopeSwitch(), button('Reset', () => { for (const l of targets()) l.adj = { ...NEUTRAL }; commit(); panel(); })),
-    ...Object.keys(NEUTRAL).map(k => slider(k[0].toUpperCase() + k.slice(1), -100, 100, () => cur().adj[k], v => { for (const l of targets()) l.adj[k] = v; })),
+    ...Object.keys(NEUTRAL).map(k => slider(k[0].toUpperCase() + k.slice(1), -100, 100, () => cur().adj[k], v => { for (const l of targets()) l.adj[k] = v; if (scope === 'all') roughly(); })),
   ],
   looks: () => {
     const row = choices('chips looks', 'Look', Object.keys(LOOKS), () => cur().look, v => { for (const l of targets()) l.look = v; commit(); });
@@ -517,7 +560,7 @@ const PANELS = {
     full.getContext('2d').putImageData(src, 0, 0);
     x.drawImage(full, (src.width - side) / 2, (src.height - side) / 2, side, side, 0, 0, 136, 136);
     full.width = 0;
-    for (const b of row.children) b.prepend(bake({ adj: cur().adj, look: b.value }, x.getImageData(0, 0, 136, 136), false));
+    for (const b of row.children) b.prepend(bake({ adj: cur().adj, look: b.value }, x.getImageData(0, 0, 136, 136)));
     return [scopeSwitch(), row];
   },
   cut: () => [
@@ -526,7 +569,7 @@ const PANELS = {
       choices('seg', 'Brush', ['Smart', 'Plain', 'Magic'], () => cut.brush, v => { cut.brush = v; if (v === 'Magic') cut.keep = false; panel(); }),
       choices('seg', 'Brush action', ['Keep', 'Erase'], () => cut.keep ? 'Keep' : 'Erase', v => cut.keep = v === 'Keep')),
     magic() ? slider('Range', 5, 150, () => cut.range, v => cut.range = v, null) : slider('Size', 6, 80, () => cut.size, v => cut.size = v, null),
-    slider('Feather', 0, 40, () => cur().feather, v => cur().feather = v),
+    slider('Feather', 0, 40, () => cur().feather, v => { cur().feather = v; shade(whole()); }),
     el('div', { className: 'row end' },
       button('Invert', () => { setMask(cut.m.map(v => 255 - v)); openCut(true); }, 'quiet', !cur().mask),
       button('Reset', () => { setMask(null); openCut(true); }, 'quiet', !cur().mask),
@@ -558,8 +601,9 @@ function panel() {
   $('layers').querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 function setTool(t) {
-  tool = t; cut.m = null;
-  if (t !== 'cut') drop('bare');
+  const painted = alone();
+  tool = t; cut.m = cut.photo = null;
+  if (painted && !alone()) { strip(); if (behind) saveSoon(); } // both wait while a photo is shown by itself
   if (t === 'crop') { cam = { z: 1, x: 0, y: 0 }; setRatio('Free'); }
   $('panel').replaceChildren();
   panel(); layout();
@@ -572,6 +616,7 @@ $('tools').onclick = e => { const t = e.target.closest('button')?.dataset.tool; 
 const icon = name => { const t = document.createElement('template'); t.innerHTML = `<svg class="i"><use href="#i-${name}"/></svg>`; return t.content.firstChild; };
 function strip() {
   $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
+  if (alone()) return; // the row is out of sight, and its pictures take a while
   $('layers').replaceChildren(...doc.layers.map((l, i) => {
     const img = baked(l), k = 112 / Math.max(img.width, img.height), c = canvas(img.width * k, img.height * k), on = l.id === sel;
     const x = c.getContext('2d');
@@ -713,9 +758,9 @@ $('file').onchange = async () => {
 
 // ---------- screens ----------
 function reset() {
-  undo = []; redo = []; last = ''; tool = null; doc = null; cam = { z: 1, x: 0, y: 0 };
+  undo = []; redo = []; last = ''; tool = null; doc = null; cam = { z: 1, x: 0, y: 0 }; thumb = ''; behind = false;
   blobs.clear(); px.clear();
-  drop('');
+  drop();
 }
 function showEditor() { $('home').hidden = true; $('editor').hidden = false; panel(); layout(); }
 async function openProject(id) {
@@ -776,7 +821,7 @@ async function flatten() {
   for (const l of doc.layers) {
     if (!l.visible) continue;
     // One photo at a time, with the editing copies let go: all of them together would run an iPhone out of canvas memory.
-    drop('');
+    drop();
     const p = await decode(blobs.get(l.src), FULL), img = bake(l, p.x.getImageData(0, 0, p.c.width, p.c.height));
     p.c.width = 0;
     place(x, l, img, 1);

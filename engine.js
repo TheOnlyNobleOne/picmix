@@ -30,6 +30,11 @@ export function process(d, adj, look) {
     v += (L.lo?.[i] || 0) * (1 - v) + (L.hi?.[i] || 0) * v;
     return fade + v * (1 - fade);
   }));
+  if (sat === 1) { // each channel stands alone, so one table per channel does both steps
+    const [r, g, b] = [[r0, r1], [g0, g1], [b0, b1]].map(([first, then]) => first.map(v => then[v]));
+    for (let i = 0; i < d.length; i += 4) { d[i] = r[d[i]]; d[i + 1] = g[d[i + 1]]; d[i + 2] = b[d[i + 2]]; }
+    return;
+  }
   const at = v => v < 0 ? 0 : v > 255 ? 255 : v | 0;
   for (let i = 0; i < d.length; i += 4) {
     const r = r0[d[i]], g = g0[d[i + 1]], b = b0[d[i + 2]];
@@ -40,25 +45,58 @@ export function process(d, adj, look) {
   }
 }
 
-// Box-blurs each row and returns the result transposed, so two calls blur both ways.
-function boxT(src, w, h, r) {
-  const out = new Uint8Array(src.length), n = 2 * r + 1;
+// Box blurs: along each row, then down with a running total per column, so memory is always read in order.
+function across(src, w, h, r) {
+  const out = new Uint8Array(src.length), k = 1 / (2 * r + 1);
   for (let y = 0; y < h; y++) {
-    const o = y * w;
+    const o = y * w, e = o + w - 1;
     let sum = src[o] * (r + 1);
-    for (let i = 1; i <= r; i++) sum += src[o + Math.min(i, w - 1)];
-    for (let x = 0; x < w; x++) {
-      out[x * h + y] = sum / n + .5;
-      sum += src[o + Math.min(x + r + 1, w - 1)] - src[o + Math.max(x - r, 0)];
+    for (let i = 1; i <= r; i++) sum += src[Math.min(o + i, e)];
+    for (let i = o; i <= e; i++) {
+      out[i] = sum * k + .5;
+      const a = i + r + 1, b = i - r;
+      sum += src[a < e ? a : e] - src[b > o ? b : o];
     }
+  }
+  return out;
+}
+function down(src, w, h, r) {
+  const out = new Uint8Array(src.length), k = 1 / (2 * r + 1), sums = new Int32Array(w);
+  for (let x = 0; x < w; x++) sums[x] = src[x] * (r + 1);
+  for (let i = 1; i <= r; i++) for (let x = 0, o = Math.min(i, h - 1) * w; x < w; x++) sums[x] += src[o + x];
+  for (let y = 0; y < h; y++) {
+    const o = y * w, a = Math.min(y + r + 1, h - 1) * w, b = Math.max(y - r, 0) * w;
+    for (let x = 0; x < w; x++) { const sum = sums[x]; out[o + x] = sum * k + .5; sums[x] = sum + src[a + x] - src[b + x]; }
   }
   return out;
 }
 
 /** Three box passes, close to a gaussian. Canvas filters are not dependable in Safari. */
 export function blur(m, w, h, r) {
-  if (r > 0) for (let i = 0; i < 3; i++) m = boxT(boxT(m, w, h, r), h, w, r);
+  if (r > 0) for (let i = 0; i < 3; i++) m = down(across(m, w, h, r), w, h, r);
   return m;
+}
+/** The same values as blur, but only where a change inside box b can show. Returns that wider box, with its values in a. */
+export function blurNear(m, w, h, b, r) {
+  const grow = by => ({ x0: Math.max(0, b.x0 - by), y0: Math.max(0, b.y0 - by), x1: Math.min(w - 1, b.x1 + by), y1: Math.min(h - 1, b.y1 + by) });
+  const part = (m, w, { x0, y0, x1, y1 }) => {
+    const bw = x1 - x0 + 1, out = new Uint8Array(bw * (y1 - y0 + 1));
+    for (let y = y0; y <= y1; y++) out.set(m.subarray(y * w + x0, y * w + x1 + 1), (y - y0) * bw);
+    return out;
+  };
+  const out = grow(3 * r), from = grow(6 * r), fw = from.x1 - from.x0 + 1; // each pass reaches r further
+  const a = blur(part(m, w, from), fw, from.y1 - from.y0 + 1, r);
+  return { ...out, a: part(a, fw, { x0: out.x0 - from.x0, y0: out.y0 - from.y0, x1: out.x1 - from.x0, y1: out.y1 - from.y0 }) };
+}
+
+/** RGBA at half the width and height, for quick previews. */
+export function halve(d, w, h) {
+  const w2 = Math.max(1, w >> 1), h2 = Math.max(1, h >> 1), out = new Uint8ClampedArray(w2 * h2 * 4), right = w > 1 ? 4 : 0, below = h > 1 ? w * 4 : 0;
+  for (let y = 0, o = 0; y < h2; y++) for (let x = 0; x < w2; x++) {
+    const i = (y * w + x) * 8;
+    for (let c = i; c < i + 4; c++) out[o++] = (d[c] + d[c + right] + d[c + below] + d[c + right + below] + 2) >> 2;
+  }
+  return out;
 }
 
 const box = (w, h, cx, cy, r) => ({
@@ -157,13 +195,15 @@ export function tapFill(m, px, w, h, cx, cy, range, val) {
     for (let c = 0; c < 3; c++) mean[c] += px[(y * w + x) * 4 + c] / n;
   const b = { x0: cx, y0: cy, x1: cx, y1: cy }, seen = new Uint8Array(w * h), stack = new Int32Array(w * h);
   const off = (i, r, g, b) => (px[i * 4] - r) ** 2 + (px[i * 4 + 1] - g) ** 2 + (px[i * 4 + 2] - b) ** 2, near = range * range;
+  const [red, green, blue] = mean, next = new Int32Array(4); // one list for every step: this runs once per pixel
   let top = 0;
   stack[top++] = cy * w + cx; seen[stack[0]] = 1; m[stack[0]] = val;
   while (top) {
     const i = stack[--top], x = i % w;
-    for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) {
+    next[0] = x > 0 ? i - 1 : -1; next[1] = x < w - 1 ? i + 1 : -1; next[2] = i - w; next[3] = i + w;
+    for (const j of next) {
       if (j < 0 || j >= seen.length || seen[j]) continue;
-      const u = j % w, v = j / w | 0, d = off(j, ...mean);
+      const u = j % w, v = j / w | 0, d = off(j, red, green, blue);
       m[j] = val; // the first pixel past the edge goes too: it is a blend of both sides
       if (u < b.x0) b.x0 = u; if (u > b.x1) b.x1 = u;
       if (v < b.y0) b.y0 = v; if (v > b.y1) b.y1 = v;
@@ -236,7 +276,12 @@ export function fillGap(px, w, h, gap) {
     sizes.unshift(s);
   }
   let seed = 1, up = null;
-  const rnd = n => (seed = seed * 48271 % 2147483647) % n;
+  // seed * 48271 % 2147483647, in steps small enough for whole-number arithmetic, which is several times faster.
+  const rnd = n => {
+    seed = 48271 * (seed % 44488) - 3399 * (seed / 44488 | 0);
+    if (seed < 0) seed += 2147483647;
+    return seed % n;
+  };
   for (const a of sizes) {
     const { w, h, rgb, gap, deep, ok, spots, sources } = a, conf = new Float32Array(w * h);
     const from = a.from = new Int32Array(w * h).fill(-1), cost = new Float32Array(w * h), trust = a.trust = new Float32Array(w * h);
@@ -318,7 +363,10 @@ export function fillGap(px, w, h, gap) {
 /** Fills the gap in the photo itself. d is RGBA, W x H, showing the same area as the w x h that fillGap saw. */
 export function patchIn(d, W, H, { from, trust, gap, w, h }) {
   const sx = W / w, sy = H / h;
-  for (let Y = 0; Y < H; Y++) for (let X = 0; X < W; X++) {
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let i = 0; i < gap.length; i++) if (gap[i] & 1) { const x = i % w, y = i / w | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  const X0 = Math.max(0, Math.floor((x0 - 1) * sx)), X1 = Math.min(W, Math.ceil((x1 + 2) * sx)), Y1 = Math.min(H, Math.ceil((y1 + 2) * sy));
+  for (let Y = Math.max(0, Math.floor((y0 - 1) * sy)); Y < Y1; Y++) for (let X = X0; X < X1; X++) {
     const cx = (X + .5) / sx - .5, cy = (Y + .5) / sy - .5, x = Math.floor(cx), y = Math.floor(cy);
     let a = 0, n = 0, r = 0, g = 0, b = 0, o = 0;
     for (let v = y; v <= y + 1; v++) for (let u = x; u <= x + 1; u++)
