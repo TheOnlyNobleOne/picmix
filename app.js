@@ -1,4 +1,4 @@
-import { LOOKS, process, blur, plainDab, smartDab, fillHoles, pull } from './engine.js';
+import { LOOKS, process, blur, plainDab, smartDab, fillHoles, pull, tapFill, fillGap, patchIn } from './engine.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -21,6 +21,7 @@ let undo = [], redo = [], last = '';
 const blobs = new Map(); // id -> { buf, type } for a photo, { m, w, h } for a mask
 const px = new Map();    // photo id -> ImageData at proxy size
 const cur = () => doc.layers.find(l => l.id === sel);
+const alone = () => tool === 'cut' || tool === 'fix'; // the tools that show one photo by itself, to paint on
 
 // ---------- storage ----------
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
@@ -73,15 +74,17 @@ function commit() {
   if (last) undo.push(last);
   if (undo.length > 30) undo.shift();
   last = now; redo = [];
-  prune(); saveSoon(); strip(); render();
+  prune();
+  while (undo.length && px.size > 20) { undo.shift(); prune(); } // every Remove leaves a whole photo behind for undo
+  saveSoon(); strip(); render();
 }
 function step(from, to) {
   if (!from.length) return;
   to.push(last);
   last = from.pop();
   doc = JSON.parse(last);
-  if (!cur()) sel = doc.layers.at(-1).id;
-  if (tool === 'cut') openCut(true);
+  if (sel && !cur()) sel = doc.layers.at(-1).id;
+  if (alone()) openCut(true);
   if (tool === 'crop') setTool(null);
   layout(); saveSoon(); strip(); panel(); render();
 }
@@ -160,16 +163,29 @@ const compose = (x, k, d = doc) => { for (const l of d.layers) if (l.visible) pl
 const stage = $('stage'), frame = $('frame'), view = $('view'), vx = view.getContext('2d');
 const dpr = () => Math.min(3, devicePixelRatio || 1);
 let raf = 0, cssK = 1; // cssK: screen points per document pixel
+let cam = { z: 1, x: 0, y: 0 }; // zoom on the whole picture, and how far its middle is from the middle of the stage
 
 function layout() {
   if (!doc) return;
-  const W = stage.clientWidth, H = stage.clientHeight, whole = tool === 'cut';
-  cssK = Math.min((W - 24) / doc.w, (H - 16) / doc.h);
-  const w = whole ? W : doc.w * cssK, h = whole ? H : doc.h * cssK;
-  Object.assign(frame.style, { width: w + 'px', height: h + 'px', left: (W - w) / 2 + 'px', top: (H - h) / 2 + 'px' });
-  frame.classList.toggle('doc', !whole);
-  view.width = Math.round(w * dpr()); view.height = Math.round(h * dpr());
-  render();
+  const W = stage.clientWidth, H = stage.clientHeight;
+  Object.assign(view.style, { width: W + 'px', height: H + 'px' });
+  view.width = Math.round(W * dpr()); view.height = Math.round(H * dpr());
+  frame.classList.toggle('doc', !alone());
+  aim(); render();
+}
+/** Puts the frame where the zoomed picture is. The canvas always covers just the stage, however far in you are. */
+function aim() {
+  const W = stage.clientWidth, H = stage.clientHeight;
+  let w = W, h = H, left = 0, top = 0;
+  if (!alone()) {
+    cssK = Math.min((W - 24) / doc.w, (H - 16) / doc.h) * cam.z;
+    w = doc.w * cssK; h = doc.h * cssK;
+    const mx = Math.max(0, (w - W + 24) / 2), my = Math.max(0, (h - H + 16) / 2);
+    cam.x = clamp(cam.x, -mx, mx); cam.y = clamp(cam.y, -my, my);
+    left = Math.round((W - w) / 2 + cam.x); top = Math.round((H - h) / 2 + cam.y);
+  }
+  Object.assign(frame.style, { width: w + 'px', height: h + 'px', left: left + 'px', top: top + 'px' });
+  Object.assign(view.style, { left: -left + 'px', top: -top + 'px' });
 }
 new ResizeObserver(layout).observe(stage);
 
@@ -178,18 +194,22 @@ function paint() {
   if (!doc) return;
   vx.setTransform(1, 0, 0, 1, 0, 0);
   vx.clearRect(0, 0, view.width, view.height);
-  $('sel').hidden = tool === 'cut' || tool === 'crop';
+  $('sel').hidden = !sel || alone() || tool === 'crop';
   $('crop').hidden = tool !== 'crop';
-  if (tool === 'cut') {
+  if (alone()) {
     const l = cur(), s = cut.s * dpr();
     vx.setTransform(l.flip ? -s : s, 0, 0, s, cut.x * dpr() + (l.flip ? cut.w * s : 0), cut.y * dpr());
-    vx.drawImage(bare(l), 0, 0);
+    vx.drawImage(tool === 'cut' ? bare(l) : baked(l), 0, 0);
     vx.drawImage(cut.shade, 0, 0);
     return;
   }
-  compose(vx, view.width / doc.w);
-  const l = cur();
-  Object.assign($('sel').style, {
+  const k = cssK * dpr(), l = cur();
+  vx.save();
+  vx.translate(frame.offsetLeft * dpr(), frame.offsetTop * dpr());
+  vx.beginPath(); vx.rect(0, 0, doc.w * k, doc.h * k); vx.clip();
+  compose(vx, k);
+  vx.restore();
+  if (l) Object.assign($('sel').style, {
     left: l.x * cssK + 'px', top: l.y * cssK + 'px', width: l.w * l.scale * cssK + 'px', height: l.h * l.scale * cssK + 'px',
     transform: `translate(-50%, -50%) rotate(${l.rot}rad)`,
   });
@@ -243,7 +263,7 @@ stage.addEventListener('pointerdown', e => {
   const p = pos(e);
   pts.set(e.pointerId, p);
   if (pts.size === 1) free = null;
-  if (tool === 'cut') pts.size === 1 ? strokeStart(p) : strokeStop(true);
+  if (alone()) pts.size === 1 ? strokeStart(p) : strokeStop(true);
   else if (tool === 'crop') { if (pts.size === 1) cropStart(p); }
   else flash();
 });
@@ -253,13 +273,19 @@ stage.addEventListener('pointermove', e => {
   const a1 = pos(e), b = [...pts].find(([id]) => id !== e.pointerId)?.[1];
   pts.set(e.pointerId, a1);
   if (tool === 'crop') { if (!b) cropMove(a1); return render(); }
-  if (tool === 'cut') {
+  if (alone()) {
     if (!b) return strokeMove(a1);
     const { c0, c1, zoom } = pinch(a0, a1, b), s = clamp(cut.s * zoom, cut.fit * .5, cut.fit * 14), z = s / cut.s;
     cut.x = c1.x + z * (cut.x - c0.x); cut.y = c1.y + z * (cut.y - c0.y); cut.s = s;
     return render();
   }
   const l = cur();
+  if (!l) { // nothing selected: the whole picture moves
+    const { c0, c1, zoom } = b ? pinch(a0, a1, b) : { c0: a0, c1: a1, zoom: 1 }, z = clamp(cam.z * zoom, 1, 10) / cam.z;
+    const X = stage.clientWidth / 2, Y = stage.clientHeight / 2;
+    cam = { z: cam.z * z, x: c1.x - X + z * (cam.x - c0.x + X), y: c1.y - Y + z * (cam.y - c0.y + Y) };
+    aim(); return render();
+  }
   flash();
   if (free?.l !== l) free = { l, x: l.x, y: l.y, rot: l.rot };
   if (!b) { free.x += (a1.x - a0.x) / cssK; free.y += (a1.y - a0.y) / cssK; return settle(l); }
@@ -274,7 +300,7 @@ stage.addEventListener('pointermove', e => {
 const lift = e => {
   if (!pts.delete(e.pointerId) || pts.size) return;
   $('gx').hidden = $('gy').hidden = true;
-  if (tool === 'cut') strokeStop(false);
+  if (alone()) strokeStop(e.type === 'pointercancel');
   else if (tool !== 'crop') commit();
 };
 stage.addEventListener('pointerup', lift);
@@ -283,27 +309,36 @@ stage.addEventListener('pointercancel', lift);
 addEventListener('gesturestart', e => e.preventDefault());
 
 // ---------- cut out ----------
-const cut = { smart: true, keep: true, size: 24, m: null, w: 0, h: 0, shade: null, x: 0, y: 0, s: 1, fit: 1 };
+const cut = { brush: 'Smart', keep: true, size: 24, range: 40, m: null, w: 0, h: 0, shade: null, x: 0, y: 0, s: 1, fit: 1 };
 let stroke = null;
+const smart = () => tool === 'cut' && cut.brush === 'Smart', magic = () => tool === 'cut' && cut.brush === 'Magic';
+const paints = () => tool === 'fix' || cut.keep ? 255 : 0;
 
+/** A copy of the layer's cut-out at w x h. Remove can leave a photo's editing copy one pixel off the size its cut-out was made for. */
+function maskAt(l, w, h) {
+  const old = l.mask && blobs.get(l.mask);
+  return !old ? null : old.w === w && old.h === h ? old.m.slice()
+    : Uint8Array.from({ length: w * h }, (_, i) => old.m[((i / w | 0) * old.h / h | 0) * old.w + (i % w * old.w / w | 0)]);
+}
 function openCut(sameView) {
-  const l = cur(), { width: w, height: h } = px.get(l.src), old = l.mask && blobs.get(l.mask);
+  const l = cur(), { width: w, height: h } = px.get(l.src);
   if (cut.shade) cut.shade.width = 0;
-  Object.assign(cut, { w, h, m: old ? old.m.slice() : null, shade: canvas(w, h) });
+  Object.assign(cut, { w, h, m: tool === 'cut' ? maskAt(l, w, h) : null, shade: canvas(w, h) });
   if (!sameView) {
     cut.s = cut.fit = Math.min((stage.clientWidth - 24) / w, (stage.clientHeight - 16) / h);
     cut.x = (stage.clientWidth - w * cut.s) / 2; cut.y = (stage.clientHeight - h * cut.s) / 2;
   }
   shade({ x0: 0, y0: 0, x1: w - 1, y1: h - 1 });
 }
-/** Repaints the dark cover over the removed part, inside box b. */
+/** Repaints the dark cover over the removed part, or the colour over what Remove will take out, inside box b. */
 function shade(b) {
   const w = b.x1 - b.x0 + 1, h = b.y1 - b.y0 + 1;
   if (w < 1 || h < 1) return;
-  const out = new ImageData(w, h), d = out.data;
+  const out = new ImageData(w, h), d = out.data, fix = tool === 'fix', [R, G, B] = fix ? [255, 138, 92] : [24, 20, 22];
   if (cut.m) for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o += 4) {
-    d[o] = 24; d[o + 1] = 20; d[o + 2] = 22;
-    d[o + 3] = (255 - cut.m[(y + b.y0) * cut.w + x + b.x0]) * .82;
+    const v = cut.m[(y + b.y0) * cut.w + x + b.x0];
+    d[o] = R; d[o + 1] = G; d[o + 2] = B;
+    d[o + 3] = fix ? v * .65 : (255 - v) * .82;
   }
   cut.shade.getContext('2d').putImageData(out, b.x0, b.y0);
 }
@@ -311,20 +346,28 @@ const whole = () => ({ x0: 0, y0: 0, x1: cut.w - 1, y1: cut.h - 1 });
 
 function strokeStart(p) {
   stroke = { before: cut.m?.slice() ?? null, box: null, from: p, far: 0 };
-  if (!cut.m) { cut.m = new Uint8Array(cut.w * cut.h).fill(cut.keep ? 0 : 255); shade(whole()); }
+  if (magic()) return; // waits for the finger to lift, in case it is the start of a pinch
+  if (!cut.m) { cut.m = blank(); shade(whole()); }
   dab(p);
+}
+const blank = () => new Uint8Array(cut.w * cut.h).fill(255 - paints());
+/** Where a point on the stage is in the photo. */
+function spot(p) {
+  const across = (p.x - cut.x) / cut.s;
+  return { x: cur().flip ? cut.w - across : across, y: (p.y - cut.y) / cut.s };
 }
 function strokeMove(p) {
   if (!stroke) return;
-  const { from } = stroke, d = Math.hypot(p.x - from.x, p.y - from.y), gap = cut.size / (cut.smart ? 2.5 : 5);
+  const { from } = stroke, d = Math.hypot(p.x - from.x, p.y - from.y), gap = cut.size / (smart() ? 2.5 : 5);
+  if (magic()) { stroke.far = Math.max(stroke.far, d); return; }
   showRing(p);
   if (d < gap) return;
   for (let t = gap; t <= d; t += gap) dab({ x: from.x + (p.x - from.x) * t / d, y: from.y + (p.y - from.y) * t / d });
   stroke.from = p; stroke.far += d;
 }
 function dab(p) {
-  const across = (p.x - cut.x) / cut.s, x = cur().flip ? cut.w - across : across, y = (p.y - cut.y) / cut.s, r = cut.size / cut.s, val = cut.keep ? 255 : 0;
-  const b = cut.smart ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
+  const { x, y } = spot(p), r = cut.size / cut.s, val = paints();
+  const b = smart() ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
   shade(b); showRing(p); render();
   if (b.x0 > b.x1 || b.y0 > b.y1) return;
   const o = stroke.box ??= b;
@@ -334,10 +377,18 @@ function dab(p) {
 function strokeStop(pinching) {
   $('ring').hidden = true;
   if (!stroke) return;
-  const { before, box, far } = stroke;
+  const { before, box, far, from } = stroke;
   stroke = null;
+  if (magic()) {
+    if (pinching || far > 12) return;
+    const { x, y } = spot(from), b = tapFill(cut.m ??= blank(), px.get(cur().src).data, cut.w, cut.h, x, y, cut.range, paints());
+    if (b.x0 > b.x1) { cut.m = before; return; }
+    fillHoles(cut.m, cut.w, b, paints(), 64); shade(whole());
+    return setMask(cut.m.slice());
+  }
   if (!box || (pinching && far < 24)) { cut.m = before; shade(whole()); return render(); }
-  if (cut.smart) { fillHoles(cut.m, cut.w, box, cut.keep ? 255 : 0, (cut.size / cut.s) ** 2 * .5); shade(box); }
+  if (tool === 'fix') return panel();
+  if (smart()) { fillHoles(cut.m, cut.w, box, paints(), (cut.size / cut.s) ** 2 * .5); shade(box); }
   setMask(cut.m.slice());
 }
 function setMask(m) {
@@ -349,6 +400,47 @@ function setMask(m) {
 function showRing(p) {
   $('ring').hidden = false;
   Object.assign($('ring').style, { left: p.x + 'px', top: p.y + 'px', width: cut.size * 2 + 'px', height: cut.size * 2 + 'px' });
+}
+
+// ---------- remove ----------
+/** Replaces the painted part of the photo with what is around it, at full size, as a new photo. */
+async function removeObject() {
+  const l = cur(), { w, h, m } = cut, { data } = px.get(l.src), shown = maskAt(l, w, h);
+  let x0 = w, y0 = h, x1 = -1, y1 = -1, full;
+  for (let i = 0; i < m.length; i++) if (m[i]) { const x = i % w, y = i / w | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  if (x1 < 0) return;
+  const pad = Math.max(48, x1 - x0, y1 - y0);
+  x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(w, x1 + pad + 1); y1 = Math.min(h, y1 + pad + 1);
+  const bw = x1 - x0, bh = y1 - y0, part = new Uint8ClampedArray(bw * bh * 4), gap = new Uint8Array(bw * bh);
+  for (let y = 0; y < bh; y++) {
+    const i = (y + y0) * w + x0;
+    part.set(data.subarray(i * 4, (i + bw) * 4), y * bw * 4);
+    for (let x = 0; x < bw; x++) gap[y * bw + x] = m[i + x] ? 1 : shown && shown[i + x] < 255 ? 2 : 0;
+  }
+  pts.clear();
+  $('editor').inert = true;
+  toast('Removing…', true);
+  await new Promise(ok => setTimeout(ok, 50)); // lets the message appear first
+  try {
+    const fill = fillGap(part, bw, bh, gap);
+    if (!fill) return toast('That’s too much to fill. Leave more of the photo around it.');
+    drop(''); // the full-size copy needs the room
+    full = await decode(blobs.get(l.src), FULL);
+    const kx = full.c.width / w, ky = full.c.height / h, X = Math.round(x0 * kx), Y = Math.round(y0 * ky);
+    const d = full.x.getImageData(X, Y, Math.round(x1 * kx) - X, Math.round(y1 * ky) - Y);
+    patchIn(d.data, d.width, d.height, fill);
+    full.x.putImageData(d, X, Y);
+    // shortcut: every Remove saves the photo as a JPEG again, which loses a trace of detail. Store only the patch if that ever shows.
+    const blob = await new Promise(ok => full.c.toBlob(ok, clearIn(data) ? 'image/png' : 'image/jpeg', .95));
+    if (!blob) throw new Error('toBlob returned nothing');
+    full.c.width = 0;
+    const src = uid(), rec = { buf: await blob.arrayBuffer(), type: blob.type }, { c, x } = await decode(rec, PROXY);
+    blobs.set(src, rec); px.set(src, x.getImageData(0, 0, c.width, c.height));
+    c.width = 0;
+    l.src = src;
+    commit(); openCut(true); panel(); toast('');
+  } catch (e) { console.error(e); toast('Couldn’t remove that. Try a smaller area.'); render(); }
+  finally { $('editor').inert = false; if (full) full.c.width = 0; }
 }
 
 // ---------- crop ----------
@@ -429,16 +521,24 @@ const PANELS = {
     return [scopeSwitch(), row];
   },
   cut: () => [
-    el('p', { className: 'hint', textContent: cur().mask ? 'Pinch with two fingers to zoom in.' : 'Paint over what you want to keep.' }),
+    el('p', { className: 'hint', textContent: magic() ? 'Tap a plain area, like a sky. Raise Range to take in more.' : cur().mask ? 'Pinch with two fingers to zoom in.' : 'Paint over what you want to keep.' }),
     el('div', { className: 'row' },
-      choices('seg', 'Brush', ['Smart', 'Plain'], () => cut.smart ? 'Smart' : 'Plain', v => cut.smart = v === 'Smart'),
+      choices('seg', 'Brush', ['Smart', 'Plain', 'Magic'], () => cut.brush, v => { cut.brush = v; if (v === 'Magic') cut.keep = false; panel(); }),
       choices('seg', 'Brush action', ['Keep', 'Erase'], () => cut.keep ? 'Keep' : 'Erase', v => cut.keep = v === 'Keep')),
-    slider('Size', 6, 80, () => cut.size, v => cut.size = v, null),
+    magic() ? slider('Range', 5, 150, () => cut.range, v => cut.range = v, null) : slider('Size', 6, 80, () => cut.size, v => cut.size = v, null),
     slider('Feather', 0, 40, () => cur().feather, v => cur().feather = v),
     el('div', { className: 'row end' },
       button('Invert', () => { setMask(cut.m.map(v => 255 - v)); openCut(true); }, 'quiet', !cur().mask),
       button('Reset', () => { setMask(null); openCut(true); }, 'quiet', !cur().mask),
       button('Done', () => setTool(null), 'primary')),
+  ],
+  fix: () => [
+    el('p', { className: 'hint', textContent: 'Paint over what you want gone, a little past its edges.' }),
+    slider('Size', 6, 80, () => cut.size, v => cut.size = v, null),
+    el('div', { className: 'row end' },
+      button('Clear', () => { openCut(true); panel(); render(); }, 'quiet', !cut.m),
+      button('Done', () => setTool(null)),
+      button('Remove', removeObject, 'primary', !cut.m)),
   ],
   crop: () => [
     choices('chips', 'Shape', Object.keys(RATIOS), () => crop.ratio, setRatio),
@@ -447,20 +547,23 @@ const PANELS = {
 };
 function panel() {
   const scroll = $('panel').querySelector('.chips')?.scrollLeft;
-  $('panel').replaceChildren(...(tool ? PANELS[tool]() : []));
-  $('panel').hidden = !tool;
+  const t = sel || tool === 'crop' ? tool : null; // the other tools work on a layer
+  $('panel').replaceChildren(...(t ? PANELS[t]() : []));
+  $('panel').hidden = !t;
   if (scroll) $('panel').querySelector('.chips')?.scrollTo(scroll, 0);
-  for (const b of $('tools').children) b.ariaPressed = String(b.dataset.tool === tool);
-  $('layers').hidden = tool === 'cut' || tool === 'crop';
+  for (const b of $('tools').children) { b.ariaPressed = String(b.dataset.tool === t); b.disabled = !sel && b.dataset.tool !== 'crop'; }
+  $('zoom').ariaPressed = String(!sel);
+  $('zoom').disabled = alone() || tool === 'crop';
+  $('layers').hidden = alone() || tool === 'crop';
   $('layers').querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 function setTool(t) {
-  tool = t;
+  tool = t; cut.m = null;
   if (t !== 'cut') drop('bare');
-  if (t === 'crop') setRatio('Free');
+  if (t === 'crop') { cam = { z: 1, x: 0, y: 0 }; setRatio('Free'); }
   $('panel').replaceChildren();
   panel(); layout();
-  if (t === 'cut') openCut();
+  if (alone()) openCut();
   render();
 }
 $('tools').onclick = e => { const t = e.target.closest('button')?.dataset.tool; if (t) setTool(t === tool ? null : t); };
@@ -477,13 +580,20 @@ function strip() {
     const b = el('button', {
       className: l.visible ? '' : 'off', ariaPressed: String(on),
       ariaLabel: `Layer ${i + 1}${l.visible ? '' : ', hidden'}${on ? ', options' : ''}`,
-      onclick: () => { if (l.id === sel) return openMenu(); sel = l.id; strip(); panel(); render(); flash(); },
+      onclick: () => { if (l.id === sel) return openMenu(); pick(l.id); flash(); },
     }, c);
     if (on) b.append(el('span', { className: 'more' }, icon('more')));
     return b;
   }));
   if (doc.layers.length < MAX_LAYERS) $('layers').append(el('button', { ariaLabel: 'Add photos', onclick: () => $('file').click() }, icon('plus')));
 }
+function pick(id) { sel = id; strip(); panel(); render(); toast(id ? '' : 'No layer selected. Pinch to zoom, drag to look around.'); }
+let was = null; // the layer to go back to
+$('zoom').onclick = () => {
+  if (!sel) { pick((doc.layers.find(l => l.id === was) ?? doc.layers.at(-1)).id); return flash(); }
+  was = sel;
+  pick(null);
+};
 function openMenu() {
   const l = cur(), i = doc.layers.indexOf(l), n = doc.layers.length;
   const move = to => () => { doc.layers.splice(i, 1); doc.layers.splice(to, 0, l); };
@@ -540,7 +650,7 @@ $('file').onchange = async () => {
 
 // ---------- screens ----------
 function reset() {
-  undo = []; redo = []; last = ''; tool = null; doc = null;
+  undo = []; redo = []; last = ''; tool = null; doc = null; cam = { z: 1, x: 0, y: 0 };
   blobs.clear(); px.clear();
   drop('');
 }
@@ -562,7 +672,7 @@ async function openProject(id) {
   } catch (e) { console.error(e); reset(); toast('Couldn’t open that project.'); }
 }
 $('back').onclick = async () => {
-  if (tool === 'cut' || tool === 'crop') setTool(null);
+  if (alone() || tool === 'crop') setTool(null);
   if (!await save() && !confirm('The latest changes aren’t saved. Leave anyway?')) return;
   reset();
   $('editor').hidden = true; $('home').hidden = false;
@@ -585,7 +695,7 @@ async function remove(id) {
   await end.catch(() => toast('Couldn’t delete that project.'));
   home();
 }
-$('undo').onclick = () => step(undo, redo);
+$('undo').onclick = () => { if (tool === 'fix' && cut.m) { openCut(true); panel(); render(); } else step(undo, redo); }; // paint goes first
 $('redo').onclick = () => step(redo, undo);
 
 let toastTimer;
@@ -597,6 +707,7 @@ function toast(text, stay) {
 
 // ---------- export ----------
 let file = null;
+const clearIn = d => { for (let i = 3; i < d.length; i += 4) if (d[i] < 250) return true; return false; };
 async function flatten() {
   const c = canvas(doc.w, doc.h), x = c.getContext('2d', { willReadFrequently: true });
   for (const l of doc.layers) {
@@ -609,10 +720,7 @@ async function flatten() {
     img.width = 0;
   }
   let clear = false;
-  for (let y = 0; y < c.height && !clear; y += 256) {
-    const d = x.getImageData(0, y, c.width, Math.min(256, c.height - y)).data;
-    for (let i = 3; i < d.length; i += 4) if (d[i] < 250) { clear = true; break; }
-  }
+  for (let y = 0; y < c.height && !clear; y += 256) clear = clearIn(x.getImageData(0, y, c.width, Math.min(256, c.height - y)).data);
   const blob = await new Promise(ok => c.toBlob(ok, clear ? 'image/png' : 'image/jpeg', .95));
   const size = `${c.width} × ${c.height}`;
   c.width = 0;
