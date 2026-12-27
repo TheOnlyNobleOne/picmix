@@ -118,8 +118,10 @@ export function plainDab(m, w, h, cx, cy, r, val) {
 /**
  * Smart brush: floods out from the brush centre through similar colours and stops at edges.
  * It reaches a little past the brush circle. px is RGBA at the mask's size.
+ * tones holds the stroke's latest shades: inside the circle those count too, so folds and shadows fill in.
+ * shortcut: background in one of those shades gets taken too, needs real edge detection if that bothers people.
  */
-export function smartDab(m, px, w, h, cx, cy, r, val) {
+export function smartDab(m, px, w, h, cx, cy, r, val, tones = []) {
   cx = Math.round(cx); cy = Math.round(cy);
   const reach = r * 1.5, b = box(w, h, cx, cy, reach);
   if (cx < 0 || cy < 0 || cx >= w || cy >= h) return b;
@@ -133,6 +135,10 @@ export function smartDab(m, px, w, h, cx, cy, r, val) {
   for (let c = 0; c < 3; c++) mean[c] /= n;
   const variance = Math.max(0, sq / n - mean[0] ** 2 - mean[1] ** 2 - mean[2] ** 2);
   const tol = Math.min(90, 40 + 2.2 * Math.sqrt(variance)), tol2 = tol * tol, step2 = tol2 * .5;
+  const now = [...mean, tol2], like = (p, t) => (px[p] - t[0]) ** 2 + (px[p + 1] - t[1]) ** 2 + (px[p + 2] - t[2]) ** 2 <= t[3];
+  tones.push(now);
+  if (tones.length > 6) tones.shift();
+  const known = p => { for (const t of tones) if (like(p, t)) return true; return false; };
 
   const bw = b.x1 - b.x0 + 1, bh = b.y1 - b.y0 + 1;
   const seen = new Uint8Array(bw * bh), stack = new Int32Array(bw * bh);
@@ -146,11 +152,11 @@ export function smartDab(m, px, w, h, cx, cy, r, val) {
       const nx = x + (k === 0) - (k === 1), ny = y + (k === 2) - (k === 3);
       if (nx < b.x0 || nx > b.x1 || ny < b.y0 || ny > b.y1) continue;
       const nj = (ny - b.y0) * bw + nx - b.x0;
-      if (seen[nj] || (nx - cx) ** 2 + (ny - cy) ** 2 > reach * reach) continue;
+      const far = (nx - cx) ** 2 + (ny - cy) ** 2;
+      if (seen[nj] || far > reach * reach) continue;
       const p = (ny * w + nx) * 4, q = i * 4;
-      const near = (px[p] - mean[0]) ** 2 + (px[p + 1] - mean[1]) ** 2 + (px[p + 2] - mean[2]) ** 2;
       const step = (px[p] - px[q]) ** 2 + (px[p + 1] - px[q + 1]) ** 2 + (px[p + 2] - px[q + 2]) ** 2;
-      if (near > tol2 || step > step2) continue;
+      if ((step > step2 || !like(p, now)) && (far > r * r || !known(p))) continue;
       seen[nj] = 1;
       stack[top++] = nj;
     }

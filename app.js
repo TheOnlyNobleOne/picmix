@@ -341,7 +341,7 @@ stage.addEventListener('pointercancel', lift);
 addEventListener('gesturestart', e => e.preventDefault());
 
 // ---------- cut out ----------
-const cut = { brush: 'Smart', keep: true, size: 24, range: 40, m: null, w: 0, h: 0, photo: null, shade: null, stale: null, x: 0, y: 0, s: 1, fit: 1 };
+const cut = { brush: 'Smart', keep: true, size: 24, range: 40, m: null, w: 0, h: 0, photo: null, pixels: null, shade: null, stale: null, x: 0, y: 0, s: 1, fit: 1 };
 let stroke = null;
 const smart = () => cut.brush === 'Smart', magic = () => cut.brush === 'Magic';
 const paints = () => cut.keep ? 255 : 0;
@@ -353,9 +353,9 @@ function maskAt(l, w, h) {
     : Uint8Array.from({ length: w * h }, (_, i) => old.m[((i / w | 0) * old.h / h | 0) * old.w + (i % w * old.w / w | 0)]);
 }
 function openCut(sameView) {
-  const l = cur(), { width: w, height: h } = px.get(l.src);
+  const l = cur(), { width: w, height: h } = px.get(l.src), data = own(l);
   if (cut.shade) cut.shade.width = cut.photo.width = 0;
-  Object.assign(cut, { w, h, m: maskAt(l, w, h), photo: bake({ adj: l.adj, look: l.look }, own(l)), shade: canvas(w, h) });
+  Object.assign(cut, { w, h, m: maskAt(l, w, h), photo: bake({ adj: l.adj, look: l.look }, data), pixels: new Uint32Array(data.data.buffer), shade: canvas(w, h) });
   if (!sameView) {
     cut.s = cut.fit = Math.min((stage.clientWidth - 24) / w, (stage.clientHeight - 16) / h);
     cut.x = (stage.clientWidth - w * cut.s) / 2; cut.y = (stage.clientHeight - h * cut.s) / 2;
@@ -368,22 +368,30 @@ function shade(b) {
   if (b.x0 <= b.x1 && b.y0 <= b.y1) cut.stale = join(cut.stale, b);
   render();
 }
-const GHOST = .15; // how much of the photo shows while it is cut out, so the layers behind it can be seen
-const TINT = Uint32Array.from({ length: 256 }, (_, v) => (255 - v) * .35 + .5 << 24 | 0x5c8aff); // orange over what is cut away
-/** Paints the tint over what is cut away, wherever that changed. */
+const GHOST = .15; // how much shows of what is not kept, so the layers behind it can be seen
+/** Photo colour c where the cut-out is v (1 to 254): that much of the photo, and orange over the rest. */
+function edge(c, v) {
+  const a = (c >>> 24) * v / 255, all = a + (255 - v) * .35, k = a / all;
+  const part = (at, orange) => (c >>> at & 255) * k + orange * (1 - k) + .5 << at;
+  return all + .5 << 24 | part(16, 0x5c) | part(8, 0x8a) | part(0, 0xff);
+}
+/** Paints what is kept in full and a tint over what is cut away, wherever that changed. */
 function reshade() {
-  const { m, w, h } = cut, x = cut.shade.getContext('2d');
+  const { m, w, h, pixels } = cut, x = cut.shade.getContext('2d');
   const b = m && blurNear(m, w, h, cut.stale, cur().feather);
   cut.stale = null;
   if (!m) return x.clearRect(0, 0, w, h);
   const bw = b.x1 - b.x0 + 1, out = new ImageData(bw, b.y1 - b.y0 + 1), o = new Uint32Array(out.data.buffer);
-  for (let j = 0; j < o.length; j++) o[j] = TINT[b.a[j]];
+  for (let y = b.y0, j = 0; y <= b.y1; y++) for (let i = y * w + b.x0, end = i + bw; i < end; i++, j++) {
+    const v = b.a[j];
+    o[j] = v === 255 ? pixels[i] : v ? edge(pixels[i], v) : 0x595c8aff; // 35% orange, blue byte first
+  }
   x.putImageData(out, b.x0, b.y0);
 }
 const whole = () => ({ x0: 0, y0: 0, x1: cut.w - 1, y1: cut.h - 1 });
 
 function strokeStart(p) {
-  stroke = { before: cut.m?.slice() ?? null, box: null, from: p, far: 0 };
+  stroke = { before: cut.m?.slice() ?? null, box: null, from: p, far: 0, tones: [] };
   if (magic()) return; // waits for the finger to lift, in case it is the start of a pinch
   if (!cut.m) { cut.m = blank(); shade(whole()); }
   dab(p);
@@ -405,7 +413,7 @@ function strokeMove(p) {
 }
 function dab(p) {
   const { x, y } = spot(p), r = cut.size / cut.s, val = paints();
-  const b = smart() ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
+  const b = smart() ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val, stroke.tones) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
   shade(b); showRing(p);
   if (b.x0 <= b.x1 && b.y0 <= b.y1) stroke.box = join(stroke.box, b);
 }
@@ -548,7 +556,7 @@ function panel() {
 }
 function setTool(t) {
   const painted = alone();
-  tool = t; cut.m = null;
+  tool = t; cut.m = cut.pixels = null;
   if (painted && !alone()) { strip(); if (behind) saveSoon(); } // both wait while a photo is shown by itself
   if (t === 'crop') { cam = { z: 1, x: 0, y: 0 }; setRatio('Free'); }
   $('panel').replaceChildren();
