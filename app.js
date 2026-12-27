@@ -1,4 +1,4 @@
-import { LOOKS, process, blur, plainDab, smartDab, fillHoles } from './engine.js';
+import { LOOKS, process, blur, plainDab, smartDab, fillHoles, pull } from './engine.js';
 
 const $ = id => document.getElementById(id);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -150,7 +150,7 @@ function place(x, l, img, k) {
   x.globalCompositeOperation = MODES[l.blend];
   x.translate(l.x * k, l.y * k);
   x.rotate(l.rot);
-  x.scale(l.scale * k, l.scale * k);
+  x.scale(l.flip ? -l.scale * k : l.scale * k, l.scale * k);
   x.drawImage(img, -l.w / 2, -l.h / 2, l.w, l.h);
   x.restore();
 }
@@ -182,7 +182,7 @@ function paint() {
   $('crop').hidden = tool !== 'crop';
   if (tool === 'cut') {
     const l = cur(), s = cut.s * dpr();
-    vx.setTransform(s, 0, 0, s, cut.x * dpr(), cut.y * dpr());
+    vx.setTransform(l.flip ? -s : s, 0, 0, s, cut.x * dpr() + (l.flip ? cut.w * s : 0), cut.y * dpr());
     vx.drawImage(bare(l), 0, 0);
     vx.drawImage(cut.shade, 0, 0);
     return;
@@ -215,11 +215,34 @@ function pinch(a0, a1, b) {
     zoom: d1 / d0, turn: Math.atan2(a1.y - b.y, a1.x - b.x) - Math.atan2(a0.y - b.y, a0.x - b.x),
   };
 }
+// Blocked storage throws in Safari; snap then just starts on every time.
+let snap = true, free = null; // free: where the fingers alone would have put the layer
+try { snap = localStorage.snap !== 'off'; } catch {}
+$('snap').ariaPressed = snap;
+$('snap').onclick = () => {
+  snap = !snap;
+  try { localStorage.snap = snap ? 'on' : 'off'; } catch {}
+  $('snap').ariaPressed = snap;
+  toast(snap ? 'Snap on' : 'Snap off');
+};
+/** Puts the layer where the fingers want it, pulled in when it is close to straight, centred or flush with a side. */
+function settle(l, turning) {
+  const square = Math.round(free.rot / (Math.PI / 2)) * Math.PI / 2;
+  if (turning) l.rot = snap && Math.abs(free.rot - square) < .05 ? square : free.rot;
+  const c = Math.abs(Math.cos(l.rot)), s = Math.abs(Math.sin(l.rot)), w = l.w * l.scale / 2, h = l.h * l.scale / 2, reach = 6 / cssK;
+  const x = snap && pull(free.x, w * c + h * s, doc.w, reach), y = snap && pull(free.y, w * s + h * c, doc.h, reach);
+  l.x = x ? x[0] : free.x; l.y = y ? y[0] : free.y;
+  $('gx').hidden = !x; $('gy').hidden = !y;
+  if (x) $('gx').style.left = x[1] * cssK + 'px';
+  if (y) $('gy').style.top = y[1] * cssK + 'px';
+  render();
+}
 stage.addEventListener('pointerdown', e => {
   if (!doc || pts.size === 2) return;
   stage.setPointerCapture(e.pointerId);
   const p = pos(e);
   pts.set(e.pointerId, p);
+  if (pts.size === 1) free = null;
   if (tool === 'cut') pts.size === 1 ? strokeStart(p) : strokeStop(true);
   else if (tool === 'crop') { if (pts.size === 1) cropStart(p); }
   else flash();
@@ -238,17 +261,19 @@ stage.addEventListener('pointermove', e => {
   }
   const l = cur();
   flash();
-  if (!b) { l.x += (a1.x - a0.x) / cssK; l.y += (a1.y - a0.y) / cssK; return render(); }
+  if (free?.l !== l) free = { l, x: l.x, y: l.y, rot: l.rot };
+  if (!b) { free.x += (a1.x - a0.x) / cssK; free.y += (a1.y - a0.y) / cssK; return settle(l); }
   const { c0, c1, zoom, turn } = pinch(a0, a1, b), s = clamp(l.scale * zoom, .02, 20), z = s / l.scale;
   const ox = frame.offsetLeft, oy = frame.offsetTop;
-  const dx = l.x - (c0.x - ox) / cssK, dy = l.y - (c0.y - oy) / cssK, cos = Math.cos(turn) * z, sin = Math.sin(turn) * z;
-  l.x = (c1.x - ox) / cssK + dx * cos - dy * sin;
-  l.y = (c1.y - oy) / cssK + dx * sin + dy * cos;
-  l.scale = s; l.rot += turn;
-  render();
+  const dx = free.x - (c0.x - ox) / cssK, dy = free.y - (c0.y - oy) / cssK, cos = Math.cos(turn) * z, sin = Math.sin(turn) * z;
+  free.x = (c1.x - ox) / cssK + dx * cos - dy * sin;
+  free.y = (c1.y - oy) / cssK + dx * sin + dy * cos;
+  l.scale = s; free.rot += turn;
+  settle(l, true);
 });
 const lift = e => {
   if (!pts.delete(e.pointerId) || pts.size) return;
+  $('gx').hidden = $('gy').hidden = true;
   if (tool === 'cut') strokeStop(false);
   else if (tool !== 'crop') commit();
 };
@@ -298,7 +323,7 @@ function strokeMove(p) {
   stroke.from = p; stroke.far += d;
 }
 function dab(p) {
-  const x = (p.x - cut.x) / cut.s, y = (p.y - cut.y) / cut.s, r = cut.size / cut.s, val = cut.keep ? 255 : 0;
+  const across = (p.x - cut.x) / cut.s, x = cur().flip ? cut.w - across : across, y = (p.y - cut.y) / cut.s, r = cut.size / cut.s, val = cut.keep ? 255 : 0;
   const b = cut.smart ? smartDab(cut.m, px.get(cur().src).data, cut.w, cut.h, x, y, r, val) : plainDab(cut.m, cut.w, cut.h, x, y, r, val);
   shade(b); showRing(p); render();
   if (b.x0 > b.x1 || b.y0 > b.y1) return;
@@ -446,7 +471,9 @@ function strip() {
   $('undo').disabled = !undo.length; $('redo').disabled = !redo.length;
   $('layers').replaceChildren(...doc.layers.map((l, i) => {
     const img = baked(l), k = 112 / Math.max(img.width, img.height), c = canvas(img.width * k, img.height * k), on = l.id === sel;
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const x = c.getContext('2d');
+    if (l.flip) x.setTransform(-1, 0, 0, 1, c.width, 0);
+    x.drawImage(img, 0, 0, c.width, c.height);
     const b = el('button', {
       className: l.visible ? '' : 'off', ariaPressed: String(on),
       ariaLabel: `Layer ${i + 1}${l.visible ? '' : ', hidden'}${on ? ', options' : ''}`,
@@ -465,6 +492,9 @@ function openMenu() {
     act('Bring forward', move(i + 1), i === n - 1),
     act('Send backward', move(i - 1), i === 0),
     act(l.visible ? 'Hide' : 'Show', () => l.visible = !l.visible),
+    // Mirrored as seen on screen, so a tilted photo leans the other way. Top to bottom is the same mirror plus half a turn.
+    act('Flip horizontal', () => { l.flip = !l.flip; l.rot = -l.rot; }),
+    act('Flip vertical', () => { l.flip = !l.flip; l.rot = Math.PI - l.rot; }),
     act('Duplicate', () => {
       const twin = { ...structuredClone(l), id: uid(), x: l.x + doc.w * .04, y: l.y + doc.w * .04 };
       doc.layers.splice(i + 1, 0, twin); sel = twin.id;

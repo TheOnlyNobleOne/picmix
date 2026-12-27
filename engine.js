@@ -141,3 +141,9 @@ export function fillHoles(m, w, b, val, maxArea) {
     if (!open && area < maxArea) for (const j of found) m[at(j)] = val;
   }
 }
+
+/** Snap along one direction: the nearest of centre-to-centre and side-to-side within reach, as [centre, line], or null. */
+export function pull(at, half, size, reach) {
+  const [best] = [[size / 2, size / 2], [half, 0], [size - half, size]].sort((a, b) => Math.abs(a[0] - at) - Math.abs(b[0] - at));
+  return Math.abs(best[0] - at) < reach ? best : null;
+}

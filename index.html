@@ -47,12 +47,17 @@ svg.i { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-widt
 
 #bar { display: flex; align-items: center; padding: 2px 8px; }
 #bar .gap { flex: 1; }
+#snap { color: var(--dim); }
+#snap[aria-pressed=true] { color: var(--accent); }
 #stage { flex: 1; min-height: 0; position: relative; overflow: hidden; touch-action: none; }
 #frame { position: absolute; }
 #view { display: block; width: 100%; height: 100%; }
 #frame.doc #view { background: repeating-conic-gradient(#2a2a2c 0 25%, #222224 0 50%) 0 0 / 20px 20px; }
 #sel { position: absolute; border: 1.5px solid var(--accent); pointer-events: none; opacity: 0; transition: opacity .25s; }
 #sel.on { opacity: 1; }
+#gx, #gy { position: absolute; background: #fff; box-shadow: 0 0 0 .5px rgb(0 0 0 / .5); pointer-events: none; }
+#gx { top: 0; bottom: 0; width: 1px; margin-left: -.5px; }
+#gy { left: 0; right: 0; height: 1px; margin-top: -.5px; }
 #crop { position: absolute; box-shadow: 0 0 0 9999px rgb(0 0 0 / .6); border: 1px solid #fff; pointer-events: none; }
 #crop i { position: absolute; width: 20px; height: 20px; border: 0 solid #fff; }
 #crop i:nth-child(1) { left: -2px; top: -2px; border-width: 4px 0 0 4px; }
@@ -115,6 +120,7 @@ dialog h2 { font-size: 18px; margin: 0 0 12px; }
   <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
   <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 5L4 9l4 4M4 9h10a5.5 5.5 0 010 11h-4"/></symbol>
   <symbol id="i-redo" viewBox="0 0 24 24"><path d="M16 5l4 4-4 4M20 9H10a5.5 5.5 0 000 11h4"/></symbol>
+  <symbol id="i-snap" viewBox="0 0 24 24"><path d="M5 4h4.5v8a2.5 2.5 0 005 0V4H19v8a7 7 0 01-14 0zM5 8h4.5M14.5 8H19"/></symbol>
   <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3.5M8 7l4-3.5L16 7M7 11H5.5v9.5h13V11H17"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
@@ -141,6 +147,7 @@ dialog h2 { font-size: 18px; margin: 0 0 12px; }
     <span class="gap"></span>
     <button id="undo" aria-label="Undo"><svg class="i"><use href="#i-undo"/></svg></button>
     <button id="redo" aria-label="Redo"><svg class="i"><use href="#i-redo"/></svg></button>
+    <button id="snap" aria-label="Snap" aria-pressed="true"><svg class="i"><use href="#i-snap"/></svg></button>
     <span class="gap"></span>
     <button id="share" aria-label="Share"><svg class="i"><use href="#i-share"/></svg></button>
   </div>
@@ -148,6 +155,8 @@ dialog h2 { font-size: 18px; margin: 0 0 12px; }
     <div id="frame" class="doc">
       <canvas id="view" role="img" aria-label="Your picture"></canvas>
       <div id="sel"></div>
+      <div id="gx" hidden></div>
+      <div id="gy" hidden></div>
       <div id="crop" hidden><i></i><i></i><i></i><i></i></div>
     </div>
     <div id="ring" hidden></div>
