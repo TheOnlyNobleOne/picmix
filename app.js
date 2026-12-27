@@ -297,7 +297,7 @@ stage.addEventListener('pointerdown', e => {
   if (pts.size === 1) free = null;
   if (alone()) pts.size === 1 ? strokeStart(p) : strokeStop(true);
   else if (tool === 'crop') { if (pts.size === 1) cropStart(p); }
-  else flash();
+  else if (!tool) flash();
 });
 stage.addEventListener('pointermove', e => {
   const a0 = pts.get(e.pointerId);
@@ -312,13 +312,12 @@ stage.addEventListener('pointermove', e => {
     return render();
   }
   const l = cur();
-  if (!l) { // nothing selected: the whole picture moves
+  if (tool || !l) { // a tool is open or nothing is selected: the whole picture moves, the layers stay where they are in it
     const { c0, c1, zoom } = b ? pinch(a0, a1, b) : { c0: a0, c1: a1, zoom: 1 }, z = clamp(cam.z * zoom, 1, 10) / cam.z;
     const X = stage.clientWidth / 2, Y = stage.clientHeight / 2;
     cam = { z: cam.z * z, x: c1.x - X + z * (cam.x - c0.x + X), y: c1.y - Y + z * (cam.y - c0.y + Y) };
     aim(); return render();
   }
-  if (tool) return; // a tool is open: the layers stay where they are
   flash();
   if (free?.l !== l) free = { l, x: l.x, y: l.y, rot: l.rot };
   if (!b) { free.x += (a1.x - a0.x) / cssK; free.y += (a1.y - a0.y) / cssK; return settle(l); }
